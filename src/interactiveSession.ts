@@ -18,10 +18,11 @@
  */
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 // Broker delivery is the LIVE path: when a pi session is running interactively
 // with the suprema-direct extension installed, the web app's message is injected
 // straight into that process as the user's own message (instant + no box). Falls
@@ -130,6 +131,9 @@ export async function sendToAgent(opts: {
   sessionId?: string;        // scanned named session UUID — resume directly into it
   sessionName?: string;      // display name — used for broker delivery to the LIVE process
   pid?: number;              // live process pid — helps broker resolve display→registered name
+  taskId?: string;           // v3.36 relay task id — enables the approve/deny permission MCP (claude)
+  relayUrl?: string;         // v3.36 the bridge's effective relay (may come from --relay, not env)
+  authHeaders?: Record<string, string>; // v3.36 the bridge's own relay auth (cap token + x-bridge-id) for the gate
 }): Promise<AgentReply> {
   const cwd = opts.cwd || process.cwd();
   let conv = conversations.get(opts.conversationId);
@@ -172,6 +176,25 @@ export async function sendToAgent(opts: {
   }
   if (conv.runtime === "codex") return sendToCodex(conv, opts);
   return sendToClaude(conv, opts);
+}
+
+// v3.36: write the one-shot mcp-config for the permission gate server.
+// File lives in os.tmpdir; name includes the task id. Removed after the run.
+function writeMcpConfig(taskId: string, relayUrl: string, authHeaders: Record<string, string>): string {
+  const self = fileURLToPath(new URL("../permission-mcp.mjs", import.meta.url));
+  const cfg = {
+    mcpServers: {
+      suprema: {
+        command: process.execPath,
+        args: [self, "--relay", relayUrl, "--task", taskId],
+        // the relay gates on the claiming bridge's identity → reuse its cap token
+        env: { SUPREMA_AUTH_HEADERS: JSON.stringify(authHeaders) },
+      },
+    },
+  };
+  const p = path.join(os.tmpdir(), `suprema-mcp-${taskId}.json`);
+  writeFileSync(p, JSON.stringify(cfg), { mode: 0o600 }); // holds the cap token
+  return p;
 }
 
 /** Pi: deliver to the LIVE process via the broker (instant, full memory) if we know
@@ -302,14 +325,36 @@ async function sendToPi(conv: AgentConversation, opts: { message: string; model?
 // Uses runHeadless (resolve on exit) — claude spawns plugin subprocesses that
 // inherit the stdout pipe and keep it open after claude exits; promisify(execFile)
 // waits on `close` → hangs forever → "Agent timed out" (the same bug pi had).
-async function sendToClaude(conv: AgentConversation, opts: { message: string; model?: string }): Promise<AgentReply> {
+async function sendToClaude(conv: AgentConversation, opts: { message: string; model?: string; taskId?: string; relayUrl?: string; authHeaders?: Record<string, string> }): Promise<AgentReply> {
   const modelArgs = opts.model ? ["--model", opts.model] : [];
   const resumeArgs = (conv.sessionId || conv.claudeSessionId) ? ["--resume", conv.sessionId || conv.claudeSessionId!] : [];
-  const args = ["--print", "--output-format", "stream-json", ...resumeArgs, ...modelArgs, opts.message];
-  try {
-    const { stdout } = await runHeadless("claude", args, {
+  // v3.36: permission gates — when we know the relay task, wire the permission
+  // MCP so tool calls the user hasn't allow-listed park as tappable questions
+  // in the app instead of being silently auto-approved/denied.
+  let mcpCfgPath: string | null = null;
+  let permArgs: string[] = [];
+  if (opts.taskId && opts.relayUrl && opts.authHeaders) {
+    try {
+      mcpCfgPath = writeMcpConfig(opts.taskId, opts.relayUrl, opts.authHeaders);
+      permArgs = ["--mcp-config", mcpCfgPath, "--permission-prompt-tool", "mcp__suprema__suprema_request_permission"];
+    } catch { /* gate wiring failed → run ungated (old behavior) */ }
+  }
+  const runOnce = (extra: string[]) =>
+    runHeadless("claude", ["--print", "--output-format", "stream-json", ...extra, ...resumeArgs, ...modelArgs, opts.message], {
       cwd: conv.cwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb" },
     });
+  try {
+    let out;
+    try {
+      out = await runOnce(permArgs);
+    } catch (first: any) {
+      // Self-heal: older claude builds reject --permission-prompt-tool/--mcp-config
+      const s = `${first?.stderr || ""} ${first?.message || ""}`;
+      if (opts.taskId && /permission-prompt-tool|mcp-config|unknown option|unrecognized/i.test(s)) {
+        out = await runOnce([]);
+      } else throw first;
+    }
+    const { stdout } = out;
     const parsed = parseStreamJson(stdout);
     if (parsed.sessionId && !conv.claudeSessionId) { conv.claudeSessionId = parsed.sessionId; persistConversations(); }
     return { answer: parsed.answer || stdout.trim(), sessionId: parsed.sessionId, usage: parsed.usage, filesChanged: parsed.filesChanged };
@@ -317,7 +362,7 @@ async function sendToClaude(conv: AgentConversation, opts: { message: string; mo
     const out = (e.stdout || "").trim();
     if (out) { const parsed = parseStreamJson(out); if (parsed.sessionId && !conv.claudeSessionId) { conv.claudeSessionId = parsed.sessionId; persistConversations(); } return { answer: parsed.answer || out.trim(), error: e.stderr?.slice(0, 200), usage: parsed.usage }; }
     return { answer: "", error: e.message?.slice(0, 300) || "claude execution failed" };
-  } finally { if (conv) { conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations(); } }
+  } finally { if (mcpCfgPath) { try { rmSync(mcpCfgPath); } catch {} } if (conv) { conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations(); } }
 }
 
 /** Codex: headless. The `codex` CLI resume flag is `--resume <id>`; format mirrors

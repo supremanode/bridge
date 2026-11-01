@@ -486,6 +486,9 @@ async function processTask(task: any): Promise<void> {
       sessionId: (task as any).sessionId,
       sessionName: (task as any).sessionName,
       pid: (task as any).pid,
+      taskId: task.id, // v3.36: enables claude permission gates (approve/deny in app)
+      relayUrl: RELAY_URL,
+      authHeaders: authHeaders(),
     });
     console.log(`✓ task ${task.id} → ${result.error ? "error" : "answered"} (${result.answer.length} chars)`);
     await postAnswer(task.id, { answer: result.answer, error: result.error, usage: result.usage, byok: !!task.byokKey, model: task.model, filesChanged: result.filesChanged, question: result.question });
