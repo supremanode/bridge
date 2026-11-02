@@ -226,8 +226,10 @@ async function registerBridge(): Promise<void> {
     const r = await fetch(`${RELAY_URL}/api/bridges`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": `Bearer ${authToken}` },
-      body: JSON.stringify({ label: capLabel, url: process.env.BRIDGE_URL || `http://localhost:${process.env.BRIDGE_PORT ?? 9764}` }),
+      // Relay SSRF guard rejects localhost, so prefer the tailnet IP when BRIDGE_URL isn't set.
+      body: JSON.stringify({ label: capLabel, url: process.env.BRIDGE_URL || (() => { const a = getApiInfo(); return `http://${a.ip ?? "localhost"}:${a.port ?? process.env.BRIDGE_PORT ?? 9764}`; })() }),
     });
+    if (!r.ok) console.warn(`[bridge] registration failed: HTTP ${r.status} ${(await r.text().catch(() => "")).slice(0, 200)} — set BRIDGE_URL to a reachable (non-localhost) address`);
     if (r.ok) { const d = await r.json(); if (d.capToken) capToken = d.capToken; if (d.id) { (globalThis as any).__RELAY_BRIDGE_ID = d.id; } }
     // Fetch session scan paths from relay (Settings UI writes these per user).
     // The bridge merges them into its session-store scanner on each poll.
@@ -235,7 +237,7 @@ async function registerBridge(): Promise<void> {
       const sr = await fetch(`${RELAY_URL}/v1/session-scan-paths`, { headers: { Authorization: `Bearer ${authToken}` } });
       if (sr.ok) { const sd = await sr.json(); if (Array.isArray(sd.paths)) { const { writeScanPaths } = await import("./sessionStoreScanner.js"); writeScanPaths(sd.paths); } }
     } catch { /* best-effort — defaults still work */ }
-  } catch { /* soft-fail — bridge still works in soft mode */ }
+  } catch (e) { console.warn(`[bridge] registration error: ${(e as Error).message}`); /* soft-fail — bridge still works in soft mode */ }
 }
 
 function authHeaders(): Record<string, string> {
