@@ -16,6 +16,7 @@
  * need to remember it. ponytail: persist conversationId↔sessionId to a file
  * so it survives bridge restart).
  */
+import { effectiveApprovals, claudeApprovalArgs } from "./approvals.js";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
@@ -134,6 +135,7 @@ export async function sendToAgent(opts: {
   taskId?: string;           // v3.36 relay task id — enables the approve/deny permission MCP (claude)
   relayUrl?: string;         // v3.36 the bridge's effective relay (may come from --relay, not env)
   authHeaders?: Record<string, string>; // v3.36 the bridge's own relay auth (cap token + x-bridge-id) for the gate
+  approvals?: string;        // user's approval mode from the relay: ask | machine | all
 }): Promise<AgentReply> {
   const cwd = opts.cwd || process.cwd();
   let conv = conversations.get(opts.conversationId);
@@ -325,36 +327,37 @@ async function sendToPi(conv: AgentConversation, opts: { message: string; model?
 // Uses runHeadless (resolve on exit) — claude spawns plugin subprocesses that
 // inherit the stdout pipe and keep it open after claude exits; promisify(execFile)
 // waits on `close` → hangs forever → "Agent timed out" (the same bug pi had).
-async function sendToClaude(conv: AgentConversation, opts: { message: string; model?: string; taskId?: string; relayUrl?: string; authHeaders?: Record<string, string> }): Promise<AgentReply> {
+async function sendToClaude(conv: AgentConversation, opts: { message: string; model?: string; taskId?: string; relayUrl?: string; authHeaders?: Record<string, string>; approvals?: string }): Promise<AgentReply> {
   const modelArgs = opts.model ? ["--model", opts.model] : [];
   const resumeArgs = (conv.sessionId || conv.claudeSessionId) ? ["--resume", conv.sessionId || conv.claudeSessionId!] : [];
   // v3.36: permission gates — when we know the relay task, wire the permission
   // MCP so tool calls the user hasn't allow-listed park as tappable questions
   // in the app instead of being silently auto-approved/denied.
+  // The user chooses the mode in the app (Settings, Approvals).
+  const mode = effectiveApprovals(opts.approvals);
   let mcpCfgPath: string | null = null;
-  let permArgs: string[] = [];
-  if (opts.taskId && opts.relayUrl && opts.authHeaders) {
+  if (mode === "ask" && opts.taskId && opts.relayUrl && opts.authHeaders) {
     try {
       mcpCfgPath = writeMcpConfig(opts.taskId, opts.relayUrl, opts.authHeaders);
-      permArgs = ["--mcp-config", mcpCfgPath, "--permission-prompt-tool", "mcp__suprema__suprema_request_permission"];
-    } catch { /* gate wiring failed → run ungated (old behavior) */ }
+    } catch (e: any) {
+      // Fail closed: without the approval gate the task does not run.
+      conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations();
+      return { answer: "", error: `Approvals could not be set up, so the task was not run (${String(e?.message ?? e).slice(0, 160)}). To run without them, change Approvals in Settings.` };
+    }
   }
+  const permArgs = claudeApprovalArgs(mode, mcpCfgPath);
   const runOnce = (extra: string[]) =>
     runHeadless("claude", ["--print", "--output-format", "stream-json", ...extra, ...resumeArgs, ...modelArgs, opts.message], {
       cwd: conv.cwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb" },
     });
   try {
-    let out;
-    try {
-      out = await runOnce(permArgs);
-    } catch (first: any) {
-      // Self-heal: older claude builds reject --permission-prompt-tool/--mcp-config
-      const s = `${first?.stderr || ""} ${first?.message || ""}`;
-      if (opts.taskId && /permission-prompt-tool|mcp-config|unknown option|unrecognized/i.test(s)) {
-        out = await runOnce([]);
-      } else throw first;
+    const { stdout, stderr, code } = await runOnce(permArgs);
+    if (code !== 0 && !stdout.trim()) {
+      // Never retry without the gate: an old Claude Code is an error, not a
+      // reason to run unapproved.
+      const noGate = mcpCfgPath !== null && /permission-prompt-tool|mcp-config|unknown option|unrecognized/i.test(stderr);
+      return { answer: "", error: noGate ? "This Claude Code version does not support approvals, so the task was not run. Update Claude Code on this machine, or change Approvals in Settings." : (stderr.trim().slice(0, 300) || "claude execution failed") };
     }
-    const { stdout } = out;
     const parsed = parseStreamJson(stdout);
     if (parsed.sessionId && !conv.claudeSessionId) { conv.claudeSessionId = parsed.sessionId; persistConversations(); }
     return { answer: parsed.answer || stdout.trim(), sessionId: parsed.sessionId, usage: parsed.usage, filesChanged: parsed.filesChanged };

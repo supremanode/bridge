@@ -22,8 +22,16 @@ import { detectHarnesses } from "./harnessDetect.js";
 import { discoverSessions } from "./sessionDiscovery.js";
 import { sendToAgent } from "./interactiveSession.js";
 import { sendViaBroker } from "./brokerClient.js";
+import { SendGate, sessionSignature, interruptInterval } from "./idle.js";
+import { runWidget, widgetTaskArgs, WIDGET_IDS } from "./widgets.js";
+import { effectiveApprovals } from "./approvals.js";
 
 const VERSION = "0.0.1";
+
+// Idle traffic: send only what changed (see idle.ts).
+const gate = { sessions: new SendGate(), history: new SendGate() };
+let activeTasks = 0;
+let lastTaskAt = 0;
 
 // Re-mark the task running every HEARTBEAT_MS while it's being processed so the
 // relay's auto-timeout timer keeps resetting — a long-but-active agent turn is
@@ -256,6 +264,7 @@ function authHeaders(): Record<string, string> {
       platform: process.platform,
       harnesses: detectedHarnessNames,
       sessionCount: lastSessionCount,
+      widgets: 1, // this bridge can install and run Hermes / OpenClaw (Widgets page)
       label: capLabel,
       tailscaleIp: api.ip,
       apiPort: api.port,
@@ -274,11 +283,16 @@ async function pushSessions(): Promise<void> {
   try {
     const sessions = await discoverSessions();
     lastSessionCount = sessions.length;
-    await relayFetch(`${RELAY_URL}/v1/bridge-sessions`, {
+    // Unchanged lists are only refreshed now and then. A running task blocks the
+    // long-poll, so this push is also what keeps the bridge "online" (30s).
+    const sig = sessionSignature(sessions);
+    if (!gate.sessions.shouldSend(sig, activeTasks > 0 ? 20_000 : 60_000)) return;
+    const r = await relayFetch(`${RELAY_URL}/v1/bridge-sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ sessions }),
     });
+    if (r.ok) gate.sessions.sent(sig);
   } catch { /* best-effort — relay may be temporarily unreachable */ }
 }
 
@@ -308,11 +322,14 @@ async function pushHistory(): Promise<void> {
       } catch { /* skip unreadable */ }
     }
     if (!history.length) return;
-    await relayFetch(`${RELAY_URL}/v1/bridge-history`, {
+    const sig = JSON.stringify(history);
+    if (!gate.history.shouldSend(sig, 60_000)) return; // relay keeps it 2 minutes
+    const r = await relayFetch(`${RELAY_URL}/v1/bridge-history`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ history }),
     });
+    if (r.ok) gate.history.sent(sig);
   } catch { /* best-effort — relay may be temporarily unreachable */ }
 }
 
@@ -394,7 +411,9 @@ async function pollPending(): Promise<any | null> {
   if (r.status === 401) {
     if (!capToken) { console.log("[bridge] 401 — registering…"); await registerBridge(); return null; }
     console.error(`[bridge] 401 — capToken rejected, re-registering…`);
-    capToken = null; (globalThis as any).__RELAY_BRIDGE_ID = undefined; await registerBridge(); return null;
+    capToken = null; (globalThis as any).__RELAY_BRIDGE_ID = undefined; await registerBridge();
+    gate.sessions.reset(); gate.history.reset(); // the relay may have restarted
+    return null;
   }
   if (r.status === 403) { console.error(`[bridge] 403 — forbidden`); return null; }
   if (!r.ok) { console.error(`[bridge] poll error: ${r.status}`); return null; }
@@ -463,14 +482,41 @@ async function tick(): Promise<void> {
 
   // Heartbeat: keep the relay's task-timeout timer from firing while we work.
   const hb = setInterval(() => { claim(task.id).catch(() => {}); }, HEARTBEAT_MS);
+  activeTasks++;
   try {
     await processTask(task);
   } finally {
     clearInterval(hb);
+    activeTasks--;
+    lastTaskAt = Date.now();
   }
 }
 
 async function processTask(task: any): Promise<void> {
+  // Widgets page: install / update / remove / status of Hermes or OpenClaw.
+  // The relay only creates these for the owner's own bridge.
+  if (task.harness === "__widget__") {
+    let req: { widget?: string; action?: string } = {};
+    try { req = JSON.parse(task.prompt); } catch { /* reported below */ }
+    console.log(`  🧩 widget ${req.widget} ${req.action}`);
+    const r = await runWidget(String(req.widget), String(req.action));
+    detectedHarnessNames = (await detectHarnesses()).map((h) => h.name);
+    await postAnswer(task.id, { answer: JSON.stringify(r), error: r.ok ? undefined : `${req.widget} ${req.action} failed` });
+    return;
+  }
+  // Hermes and OpenClaw: one headless turn per message (no resume yet).
+  if (WIDGET_IDS.includes(task.harness)) {
+    const cmd = widgetTaskArgs(task.harness, task.prompt, effectiveApprovals(task.approvals), task.model);
+    if (!cmd) { await postAnswer(task.id, { answer: "", error: `${task.harness} is not installed on this machine. Install it from the Widgets page.` }); return; }
+    try {
+      const { stdout } = await run(cmd.bin, cmd.args, { cwd: task.cwd || process.cwd(), timeout: 10 * 60_000, maxBuffer: 10 * 1024 * 1024, env: { ...process.env, TERM: "dumb" } });
+      await postAnswer(task.id, { answer: stdout.trim() || "(no answer)", model: task.model });
+    } catch (e: any) {
+      const hint = e.killed ? " It timed out: check that a model is set up on this machine (hermes setup / openclaw onboard)." : "";
+      await postAnswer(task.id, { answer: (e.stdout ?? "").trim(), error: `${task.harness} failed.${hint} ${String(e.stderr ?? e.message ?? "").slice(-300)}` });
+    }
+    return;
+  }
   // (History is no longer a task — the bridge pushes each session's JSONL tail to
   // the relay every 15s via pushHistory(); the relay serves it from a hot cache.
   // Only sends flow through this poll/claim/answer loop now.)
@@ -491,6 +537,7 @@ async function processTask(task: any): Promise<void> {
       taskId: task.id, // v3.36: enables claude permission gates (approve/deny in app)
       relayUrl: RELAY_URL,
       authHeaders: authHeaders(),
+      approvals: (task as any).approvals,
     });
     console.log(`✓ task ${task.id} → ${result.error ? "error" : "answered"} (${result.answer.length} chars)`);
     await postAnswer(task.id, { answer: result.answer, error: result.error, usage: result.usage, byok: !!task.byokKey, model: task.model, filesChanged: result.filesChanged, question: result.question });
@@ -645,14 +692,18 @@ async function main(): Promise<void> {
   pushSessions().catch(() => {});
   setInterval(() => { pushSessions().catch(() => {}); }, 10_000);
   // interrupt loop — fast poll so Stop/ESC reaches the live session quickly.
-  setInterval(() => { pollInterrupts().catch(() => {}); }, 1_500);
+  // Every 1.5s while a task runs or ran in the last 5 minutes, else every 15s.
+  let lastInterruptPoll = 0;
+  setInterval(() => {
+    if (Date.now() - lastInterruptPoll < interruptInterval(activeTasks, lastTaskAt, Date.now())) return;
+    lastInterruptPoll = Date.now();
+    pollInterrupts().catch(() => {});
+  }, 1_500);
   // history-push loop — option B: the bridge pushes the live history tail every
   // 15s so the relay can serve /v1/agent-history from a hot cache (no task queue).
   // Runs after the index is warm so each readSessionHistory is ~5ms.
   setTimeout(() => { pushHistory().catch(() => {}); }, 8_000);
   setInterval(() => { pushHistory().catch(() => {}); }, 15_000);
-  // immediate first tick
-  tick().catch(() => {});
 }
 
 main();

@@ -10,6 +10,9 @@ Suprema Node is a mobile-first control plane for AI coding agents. The bridge ru
 - **Interactive sessions** — `--resume` a running named session; deliver messages to a live agent process.
 - **Fleet management** — register one bridge per machine; the relay tracks devices + routes tasks by priority.
 - **Extension** — optional browser extension pairs with the relay for inline messaging.
+- **Approvals** — each user chooses whether agents ask before acting (default), follow the machine's own limit, or run without asking; the setting is in the Suprema app.
+- **Widgets** — installs, updates and runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) and [OpenClaw](https://github.com/openclaw/openclaw) on this machine, from the Suprema app's Widgets page.
+- **Quiet when idle** — about 9 requests a minute to the relay per idle machine (was about 55).
 
 ## Install
 
