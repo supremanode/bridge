@@ -20,7 +20,8 @@ import { join } from "node:path";
 import { startStatusServer, getStatus, getApiInfo } from "./statusServer.js";
 import { detectHarnesses } from "./harnessDetect.js";
 import { discoverSessions } from "./sessionDiscovery.js";
-import { sendToAgent } from "./interactiveSession.js";
+import { sendToAgent, forgetConversation } from "./interactiveSession.js";
+import { listRules, removeRule } from "../gate.mjs";
 import { sendViaBroker } from "./brokerClient.js";
 import { SendGate, sessionSignature, interruptInterval } from "./idle.js";
 import { runWidget, widgetTaskArgs, WIDGET_IDS } from "./widgets.js";
@@ -106,6 +107,8 @@ const HARNESS_FILTER = flagHarness || process.env.HARNESS || undefined; // restr
 // this bridge is authorized to claim the user's tasks (SECURITY-AUDIT.md
 // bridge adapter fix). Cached in-memory; re-fetched if the relay 401s.
 let capToken: string | null = null;
+let lastRegisterAttempt = 0;
+const REGISTER_RETRY_MS = 60_000;
 let capLabel = flagLabel || process.env.BRIDGE_LABEL || BRIDGE_ID;
 let detectedHarnessNames: string[] = []; // set in main(), sent on every poll
 let lastSessionCount = 0; // updated by the session-push loop; sent in the lightweight poll header
@@ -138,6 +141,26 @@ async function execOneshot(harness: string, prompt: string, cwd?: string, model?
     return { answer: "", error: e.message?.slice(0, 300) || "harness execution failed" };
   }
 }
+
+/**
+ * One headless turn with the user's Approvals setting applied. Claude Code,
+ * Codex and pi take the same road as a conversation (gate for "ask", Codex
+ * read-only for "ask"); a message that names a session continues that session.
+ * The conversation record is dropped afterwards: there is nothing to resume.
+ */
+async function runOneShot(task: any, cwd?: string): Promise<HarnessResult> {
+  if (!APPROVAL_HARNESSES.has(task.harness)) return execOneshot(task.harness, task.prompt, cwd, task.model);
+  const conversationId = `oneshot:${task.id}`;
+  try {
+    const r = await sendToAgent({
+      conversationId, message: task.prompt, cwd, model: task.model, harness: task.harness,
+      sessionId: task.sessionId, sessionName: task.sessionName,
+      taskId: task.id, relayUrl: RELAY_URL, authHeaders: authHeaders(), approvals: task.approvals,
+    });
+    return { answer: r.answer, error: r.error, usage: r.usage };
+  } finally { forgetConversation(conversationId); }
+}
+const APPROVAL_HARNESSES = new Set(["claude-code", "codex", "pi"]);
 
 /** Parse claude-code stream-json NDJSON → { answer, usage }. */
 function parseStreamJson(stdout: string): { answer: string; usage?: { inputTokens: number; outputTokens: number } } {
@@ -196,7 +219,8 @@ function harnessArgs(harness: string, prompt: string, model?: string): { bin: st
   const modelArgs = model ? ["--model", model] : [];
   switch (harness) {
     case "claude-code":
-      return { bin: "claude", args: ["--print", "--output-format", "stream-json", ...modelArgs, prompt] };
+      // --verbose: Claude Code refuses --print with stream-json without it.
+      return { bin: "claude", args: ["--print", "--output-format", "stream-json", "--verbose", ...modelArgs, prompt] };
     case "codex":
       return { bin: "codex", args: ["--quiet", ...modelArgs, prompt] };
     case "opencode":
@@ -225,6 +249,7 @@ function harnessBin(harness: string): string | null {
  * (legacy: operator pre-issued JWT) is set, register and get a cap token.
  * Idempotent — safe to call every boot. */
 async function registerBridge(): Promise<void> {
+  lastRegisterAttempt = Date.now();
   // v3.15: prefer the self-serve bridge API key (long-lived, revocable, scoped).
   const bridgeKey = process.env.BRIDGE_KEY;
   const legacyToken = process.env.BRIDGE_USER_TOKEN;
@@ -237,7 +262,16 @@ async function registerBridge(): Promise<void> {
       // Relay SSRF guard rejects localhost, so prefer the tailnet IP when BRIDGE_URL isn't set.
       body: JSON.stringify({ label: capLabel, url: process.env.BRIDGE_URL || (() => { const a = getApiInfo(); return `http://${a.ip ?? "localhost"}:${a.port ?? process.env.BRIDGE_PORT ?? 9764}`; })() }),
     });
-    if (!r.ok) console.warn(`[bridge] registration failed: HTTP ${r.status} ${(await r.text().catch(() => "")).slice(0, 200)} — set BRIDGE_URL to a reachable (non-localhost) address`);
+    if (!r.ok) {
+      // 401: the relay no longer knows this key (revoked, replaced, or created
+      // before a database restore). Polls then go out without an account, which
+      // looks healthy (204) while the machine belongs to nobody: say it plainly.
+      console.error(
+        r.status === 401
+          ? `[bridge] NOT LINKED: the relay rejected BRIDGE_KEY (HTTP 401). This machine is not connected to your Suprema account and will receive no tasks. Create a new key in the app (Settings > Machines), put it in .env as BRIDGE_KEY, then restart the bridge. Retrying every ${Math.round(REGISTER_RETRY_MS / 1000)} s.`
+          : `[bridge] registration failed: HTTP ${r.status} ${(await r.text().catch(() => "")).slice(0, 200)} — set BRIDGE_URL to a reachable (non-localhost) address`,
+      );
+    }
     if (r.ok) { const d = await r.json(); if (d.capToken) capToken = d.capToken; if (d.id) { (globalThis as any).__RELAY_BRIDGE_ID = d.id; } }
     // Fetch session scan paths from relay (Settings UI writes these per user).
     // The bridge merges them into its session-store scanner on each poll.
@@ -265,6 +299,8 @@ function authHeaders(): Record<string, string> {
       harnesses: detectedHarnessNames,
       sessionCount: lastSessionCount,
       widgets: 1, // this bridge can install and run Hermes / OpenClaw (Widgets page)
+      approvals: 2, // 1: Claude Code asks in the app; 2: also pi, Codex modes, saved rules below
+      approvalRules: listRules(),
       label: capLabel,
       tailscaleIp: api.ip,
       apiPort: api.port,
@@ -390,6 +426,16 @@ async function pollInterrupts(): Promise<void> {
 }
 
 async function pollPending(): Promise<any | null> {
+  // A configured key that the relay rejected is retried on its own clock: an
+  // anonymous poll answers 204 and never triggers the 401 path below.
+  const linked = !!(process.env.BRIDGE_KEY || process.env.BRIDGE_USER_TOKEN);
+  if (linked && !capToken) {
+    // A machine that was given a key but is not linked runs nothing: without
+    // the token the relay would treat it as an anonymous bridge and could hand
+    // it one-shot tasks of other accounts.
+    if (Date.now() - lastRegisterAttempt > REGISTER_RETRY_MS) await registerBridge();
+    return null;
+  }
   // v3.30 long-poll: hold the request up to WAIT_S so the relay can return the
   // INSTANT a task appears (and idle traffic drops ~12x). 0 = legacy instant poll.
   const params: string[] = [];
@@ -504,6 +550,19 @@ async function processTask(task: any): Promise<void> {
     await postAnswer(task.id, { answer: JSON.stringify(r), error: r.ok ? undefined : `${req.widget} ${req.action} failed` });
     return;
   }
+  // Saved "Always allow" rules of the approval gates (Approvals page). The
+  // rules themselves travel in the poll status; the relay only asks for removals.
+  if (task.harness === "__approvals__") {
+    let req: { action?: string; key?: string } = {};
+    try { req = JSON.parse(task.prompt); } catch { /* answered as a bad request below */ }
+    const key = typeof req.key === "string" ? req.key : "";
+    const known = req.action === "remove" && !!key && listRules().some((r) => r.key === key);
+    if (known) removeRule(key);
+    const error = known ? undefined : req.action === "remove" ? "rule not found" : `unknown approvals action: ${req.action}`;
+    console.log(`  approvals ${req.action} ${key} -> ${error ?? "removed"}`);
+    await postAnswer(task.id, { answer: JSON.stringify({ ok: !error, rules: listRules() }), error });
+    return;
+  }
   // Hermes and OpenClaw: one headless turn per message (no resume yet).
   if (WIDGET_IDS.includes(task.harness)) {
     const cmd = widgetTaskArgs(task.harness, task.prompt, effectiveApprovals(task.approvals), task.model);
@@ -577,7 +636,7 @@ async function processTask(task: any): Promise<void> {
     }
   }
   const result = useDeep
-    ? await execOneshot(task.harness, task.prompt, execCwd, task.model)
+    ? await runOneShot(task, execCwd)
     : await execPty(task.harness, task.prompt, execCwd);
   // Task 5: capture git diffs for the exec dir (worktree if used, else cwd).
   result.filesChanged = await captureGitDiff(execCwd);
@@ -665,7 +724,8 @@ async function main(): Promise<void> {
   // Soft mode today: if the relay 401s on poll, we re-register lazily.
   await registerBridge();
   if (capToken) console.log(`  bridge token: acquired (90d)`);
-  else console.log(`  bridge token: none (soft mode — set BRIDGE_USER_TOKEN to register)`);
+  else if (process.env.BRIDGE_KEY || process.env.BRIDGE_USER_TOKEN) console.log(`  bridge token: NOT LINKED (the relay rejected the key; this machine runs no tasks until it is fixed)`);
+  else console.log(`  bridge token: none (soft mode — set BRIDGE_KEY to link this machine to your account)`);
 
   console.log(`▶ Suprema Bridge ${BRIDGE_ID} → ${RELAY_URL}  (${POLL_WAIT_S > 0 ? `long-poll ${POLL_WAIT_S}s` : `poll every ${POLL_INTERVAL_MS}ms`}${HARNESS_FILTER ? `, harness=${HARNESS_FILTER}` : ""})`);
   // v3.30 poll loop — SEQUENTIAL self-scheduling, not setInterval: a 25s

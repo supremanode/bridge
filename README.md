@@ -10,7 +10,7 @@ Suprema Node is a mobile-first control plane for AI coding agents. The bridge ru
 - **Interactive sessions** — `--resume` a running named session; deliver messages to a live agent process.
 - **Fleet management** — register one bridge per machine; the relay tracks devices + routes tasks by priority.
 - **Extension** — optional browser extension pairs with the relay for inline messaging.
-- **Approvals** — each user chooses whether agents ask before acting (default), follow the machine's own limit, or run without asking; the setting is in the Suprema app.
+- **Approvals** — each user chooses in the Suprema app whether agents ask before acting (default), follow the machine's own settings, or run without asking. The bridge applies that setting per agent; see [Approvals](#approvals).
 - **Widgets** — installs, updates and runs [Hermes Agent](https://github.com/NousResearch/hermes-agent) and [OpenClaw](https://github.com/openclaw/openclaw) on this machine, from the Suprema app's Widgets page.
 - **Quiet when idle** — about 9 requests a minute to the relay per idle machine (was about 55).
 
@@ -59,6 +59,24 @@ The bridge is deliberately thin: it discovers harnesses, forwards prompts, and r
 | `RELAY_URL` | `http://localhost:4000` | Relay endpoint |
 | `BRIDGE_ID` | hostname | Friendly device name shown in the app |
 | `BRIDGE_TOKEN` | — | Auth token from your Suprema account |
+| `BRIDGE_KEY` | — | Bridge key from your Suprema account. If the relay rejects it, the bridge logs `NOT LINKED` and runs no tasks until it is fixed |
+| `SUPREMA_APPROVALS` | — | Cap on this machine: `ask`, `machine` or `all`. The stricter of this and the user's setting is used |
+
+## Approvals
+
+The setting lives in the Suprema app (Settings > Approvals) and is sent with every task. The stricter of the user's setting and the machine's `SUPREMA_APPROVALS` cap wins. What each setting means per agent:
+
+| Agent | Approve (ask) | Machine settings | Run without asking |
+|---|---|---|---|
+| Claude Code | asks in the app (Approve / Always allow / Deny) | Claude Code's own permission settings; a step that needs a prompt has no terminal to ask in and is refused | `--dangerously-skip-permissions` |
+| pi | asks in the app | no checks (pi has none of its own) | no checks |
+| Codex | `--sandbox read-only` (Codex cannot ask outside its own terminal) | Codex's own sandbox | `--dangerously-bypass-approvals-and-sandbox` |
+| Hermes, OpenClaw | their own settings; they cannot ask through the app | their own settings | Hermes: `--yolo` |
+
+- Claude Code asks through a small permission tool (`permission-mcp.mjs`, built on `gate.mjs`) that shows the question in the app and waits up to 4 minutes. No answer, or a relay that cannot be reached, means "not allowed".
+- pi turns started by the bridge load `extension/suprema-approvals`; a message sent into an open pi window goes through `extension/suprema-direct`, which gates that one turn. Restart open pi windows once after updating so the new add-on is loaded.
+- "Always allow" rules are kept in `~/.suprema/bridge/permissions.json`, keyed on the whole command or on the file. The Approvals page in the app lists them per machine and removes them through this bridge.
+- If approvals cannot be set up for a task that needs them, the task is not run.
 
 ## License
 

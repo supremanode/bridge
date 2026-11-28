@@ -1,0 +1,21 @@
+/** Types for gate.mjs (plain ESM, loaded by the bridge build and by pi extensions). */
+export declare const POLL_MS: number;
+export declare const MAX_WAIT_MS: number;
+export declare const OPTIONS: string[];
+export declare const CACHE_FILE: string;
+export declare function needsApproval(toolName: string, hints?: { readOnlyHint?: boolean } | undefined): boolean;
+export declare function cacheKey(toolName: string, input: unknown): string | null;
+export declare function readRules(): Record<string, string>;
+export declare function listRules(limit?: number): Array<{ key: string; tool: string; target: string }>;
+export declare function removeRule(key: string): boolean;
+export declare function clearRules(): void;
+export declare function describeInput(toolName: string, input: unknown): string;
+export declare function createGate(o: {
+  relayUrl: string;
+  taskId: string;
+  headers?: Record<string, string>;
+  log?: (m: string) => void;
+  waitMs?: number;
+  pollMs?: number;
+  fetchImpl?: typeof fetch;
+}): (toolName: string, input: unknown) => Promise<{ ok: boolean; choice?: string; remembered?: boolean; reason?: string }>;

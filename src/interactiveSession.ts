@@ -16,7 +16,8 @@
  * need to remember it. ponytail: persist conversationId↔sessionId to a file
  * so it survives bridge restart).
  */
-import { effectiveApprovals, claudeApprovalArgs } from "./approvals.js";
+import { effectiveApprovals, claudeApprovalArgs, codexApprovalArgs } from "./approvals.js";
+import { codexFailure, parseCodexJson } from "./codexReply.js";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
@@ -169,6 +170,16 @@ export async function sendToAgent(opts: {
   // extension isn't installed, or this is a `-p` run with no live process). Both
   // paths yield clean stderr/stdout; broker wins on speed + live-visibility.
   if (conv.runtime === "pi") {
+    // Approvals "Ask": every tool call that changes something is asked about in
+    // the app. Needs the relay task to ask through, like Claude Code's gate.
+    if (effectiveApprovals(opts.approvals) === "ask") {
+      const gate = opts.taskId && opts.relayUrl && opts.authHeaders ? { task: opts.taskId, relay: opts.relayUrl, auth: opts.authHeaders } : null;
+      if (!gate) {
+        conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations();
+        return { answer: "", error: "Approvals could not be set up, so the task was not run (this bridge has no relay task to ask through)." };
+      }
+      return sendToPiGated(conv, opts, gate);
+    }
     // undefined = "not delivered, try headless"; a reply object (even with an
     // error) = "delivered — do NOT also run headless" (would double-execute
     // the message against the same live session / JSONL).
@@ -228,7 +239,7 @@ function cleanPiReply(raw: string): string {
 // Once `sendViaBroker` reports delivered:true, we always return a reply object
 // (answer, question, or error) — never undefined — so the caller can't also run
 // headless and double-execute the message against the same live session.
-async function sendToPiBroker(conv: AgentConversation, opts: { message: string; model?: string }): Promise<AgentReply | undefined> {
+async function sendToPiBroker(conv: AgentConversation, opts: { message: string; model?: string }, gate?: PiGate): Promise<AgentReply | undefined> {
   if (!conv.sessionName) return undefined;
   // Is the target session's suprema-direct receiver currently live on the
   // broker? Matched by the `#suprema-direct`-suffixed name ONLY — the
@@ -236,15 +247,13 @@ async function sendToPiBroker(conv: AgentConversation, opts: { message: string; 
   // pid (both run in the same pi process), so an unsuffixed name or pid match
   // would be ambiguous between the two extensions' entries. See brokerClient's
   // sendToSession for the full rationale.
-  const directName = `${conv.sessionName}#suprema-direct`;
-  let reachable = false;
-  try { reachable = (await listBrokerSessions()).some((s: any) => s.name === directName || s.name?.toLowerCase() === directName.toLowerCase()); }
-  catch { return undefined; }
-  if (!reachable) return undefined;
+  const state = await piReceiver(conv.sessionName);
+  // Under "ask" an older live receiver cannot gate, so it does not get the message.
+  if (state === "none" || (gate && state === "old")) return undefined;
 
   const sentAt = Date.now();
   let delivered = false;
-  try { delivered = await sendViaBroker(conv.sessionName!, opts.message); }
+  try { delivered = await sendViaBroker(conv.sessionName!, gate ? turnMessage(opts.message, gate) : opts.message); }
   catch { return undefined; }
   if (!delivered) return undefined;
 
@@ -269,7 +278,60 @@ function execCwdForConv(conv: AgentConversation): string | undefined {
   return conv.cwd && conv.cwd !== process.cwd() ? conv.cwd : undefined;
 }
 
-async function sendToPi(conv: AgentConversation, opts: { message: string; model?: string }): Promise<AgentReply> {
+// ── pi under Approvals "Ask" ────────────────────────────────────────────────────
+interface PiGate { task: string; relay: string; auth: Record<string, string> }
+const DIRECT_SUFFIX = "#suprema-direct";
+const GATE_SUFFIX = "#suprema-gate"; // registered by the add-on when it can gate a turn
+const TURN_PREFIX = "__SUPREMA_TURN__"; // same string as in extension/suprema-direct
+const GATE_EXT_DIR = fileURLToPath(new URL("../extension/suprema-approvals", import.meta.url));
+
+/** What the live pi receiver of a session can do: nothing, deliver only, or deliver with approvals. */
+async function piReceiver(sessionName?: string): Promise<"none" | "old" | "gate"> {
+  if (!sessionName) return "none";
+  let list: Array<{ name?: string }> = [];
+  try { list = await listBrokerSessions(); } catch { return "none"; }
+  const names = new Set(list.map((s) => String(s.name || "").toLowerCase()));
+  if (!names.has(`${sessionName}${DIRECT_SUFFIX}`.toLowerCase())) return "none";
+  return names.has(`${sessionName}${GATE_SUFFIX}`.toLowerCase()) ? "gate" : "old";
+}
+
+/** A message the live add-on arms the gate for, carrying the user's text. */
+function turnMessage(text: string, gate: PiGate): string {
+  return `${TURN_PREFIX} ${JSON.stringify({ text, gate })}`;
+}
+
+/** pi's environment: the gate variables exist only for a gated turn. */
+function piEnv(gate?: PiGate): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, TERM: "dumb" };
+  delete env.SUPREMA_GATE_TASK; delete env.SUPREMA_GATE_RELAY; delete env.SUPREMA_GATE_AUTH;
+  if (gate) { env.SUPREMA_GATE_TASK = gate.task; env.SUPREMA_GATE_RELAY = gate.relay; env.SUPREMA_GATE_AUTH = JSON.stringify(gate.auth); }
+  return env;
+}
+
+/** Drop a conversation the bridge made for a single task (there is nothing to resume). */
+export function forgetConversation(conversationId: string): void { conversations.delete(conversationId); persistConversations(); }
+
+/**
+ * pi with Approvals "Ask". A live pi window that runs the current add-on gets
+ * the message with the gate armed inside it. One with an older add-on is left
+ * alone: it cannot ask, and running headless next to a session it is writing
+ * would race the session file. No live window -> headless with the gate.
+ */
+async function sendToPiGated(conv: AgentConversation, opts: { message: string; model?: string }, gate: PiGate): Promise<AgentReply> {
+  const state = await piReceiver(conv.sessionName);
+  const idle = () => { conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations(); };
+  if (state === "old") {
+    idle();
+    return { answer: "", sessionId: conv.sessionId || conv.piSessionId, error: "The pi window open for this session runs an older Suprema add-on, so it cannot ask for approval here. Restart that pi session (or run the Suprema installer on the machine again), then send the message again." };
+  }
+  if (state === "gate") {
+    const reply = await sendToPiBroker(conv, opts, gate).catch(() => undefined);
+    if (reply) { idle(); return reply; } // delivered: never also run it headless
+  }
+  return sendToPi(conv, opts, gate);
+}
+
+async function sendToPi(conv: AgentConversation, opts: { message: string; model?: string }, gate?: PiGate): Promise<AgentReply> {
   // Standalone headless resume — NO pi-network broker. The bridge runs pi's own
   // `-p --session <id>`, so the reply comes straight off stdout: clean (no From:/
   // border/network_comm framing) AND we never miss a tool-call reply (the broker
@@ -303,13 +365,15 @@ async function sendToPi(conv: AgentConversation, opts: { message: string; model?
   try {
     // --session resumes an existing session file; --session-id creates one if missing.
     const flag = conv.sessionId ? "--session" : "--session-id";
-    const piArgs = process.env.SUPREMA_AGENT_EXTENSIONS === "1" ? [] : ["--no-extensions"];
+    // Under "ask" the turn runs with the Suprema gate extension loaded.
+    const gateArgs = gate ? ["-e", GATE_EXT_DIR] : [];
+    const piArgs = process.env.SUPREMA_AGENT_EXTENSIONS === "1" ? gateArgs : ["--no-extensions", ...gateArgs];
     const args = ["-p", ...piArgs, flag, targetSession, opts.message];
     // runHeadless resolves on the child EXIT event (not `close`) — pi's spawned
     // workers keep the stdout pipe open after pi exits, which would hang
     // promisify(execFile) forever. A waiting timeout was the "Agent timed out".
     const { stdout, stderr, code, signal } = await runHeadless("pi", args, {
-      cwd: execCwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb" },
+      cwd: execCwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: piEnv(gate),
     });
     const answer = cleanPiReply(stdout);
     if (!answer && (code !== 0 && code !== null)) return { answer: "", error: (stderr || `pi exited ${code ?? signal}`).slice(0, 300) || "pi execution failed", sessionId: conv.sessionId || conv.piSessionId };
@@ -346,8 +410,11 @@ async function sendToClaude(conv: AgentConversation, opts: { message: string; mo
     }
   }
   const permArgs = claudeApprovalArgs(mode, mcpCfgPath);
+  // "--verbose" is required by Claude Code whenever --print is combined with
+  // --output-format stream-json ("stream-json requires --verbose"); older
+  // versions accept the flag too, so it is always passed.
   const runOnce = (extra: string[]) =>
-    runHeadless("claude", ["--print", "--output-format", "stream-json", ...extra, ...resumeArgs, ...modelArgs, opts.message], {
+    runHeadless("claude", ["--print", "--output-format", "stream-json", "--verbose", ...extra, ...resumeArgs, ...modelArgs, opts.message], {
       cwd: conv.cwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb" },
     });
   try {
@@ -371,16 +438,21 @@ async function sendToClaude(conv: AgentConversation, opts: { message: string; mo
 /** Codex: headless. The `codex` CLI resume flag is `--resume <id>`; format mirrors
  *  claude. If `codex` isn't installed, runHeadless fails fast (ENOENT) → a clear
  *  error instead of a hang. */
-async function sendToCodex(conv: AgentConversation, opts: { message: string; model?: string }): Promise<AgentReply> {
+async function sendToCodex(conv: AgentConversation, opts: { message: string; model?: string; approvals?: string }): Promise<AgentReply> {
   const modelArgs = opts.model ? ["-m", opts.model] : [];
   const resumeArgs = (conv.sessionId) ? ["--resume", conv.sessionId] : [];
-  const args = ["exec", "--json", ...resumeArgs, ...modelArgs, opts.message];
+  // --skip-git-repo-check: codex refuses any folder that is not a git repo
+  // ("Not inside a trusted directory") and prints nothing; folders picked in
+  // the app rarely are repos.
+  const args = ["exec", "--json", "--skip-git-repo-check", ...codexApprovalArgs(effectiveApprovals(opts.approvals)), ...resumeArgs, ...modelArgs, opts.message];
   try {
-    const { stdout } = await runHeadless("codex", args, {
+    const { stdout, stderr, code } = await runHeadless("codex", args, {
       cwd: conv.cwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb" },
     });
-    const parsed = parseStreamJson(stdout);
-    return { answer: parsed.answer || stdout.trim(), sessionId: parsed.sessionId, usage: parsed.usage };
+    const parsed = parseCodexJson(stdout);
+    // codex --json has no "result" line: an empty answer is a failure, so say why
+    // instead of reporting an answered task with no text.
+    return { answer: parsed.answer, error: codexFailure(parsed, stderr, code), sessionId: parsed.sessionId, usage: parsed.usage };
   } catch (e: any) {
     return { answer: "", error: (e.message || "").includes("ENOENT") ? "codex CLI not installed on the bridge machine" : (e.message?.slice(0, 300) || "codex execution failed") };
   } finally { if (conv) { conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations(); } }

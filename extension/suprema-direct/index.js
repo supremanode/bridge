@@ -27,6 +27,7 @@ import { createConnection } from "node:net";
 import { existsSync, appendFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createGate, needsApproval } from "../../gate.mjs";
 
 const BROKER_SOCK = process.env.PI_BROKER_SOCK || join(homedir(), ".pi/agent/intercom/broker.sock");
 const DIRECT_SUFFIX = "#suprema-direct";
@@ -35,6 +36,14 @@ const DIRECT_SUFFIX = "#suprema-direct";
 // ponytail: string sentinel over a new broker message type — the text channel
 // already works end-to-end; keep this string identical in the bridge.
 const INTERRUPT_SENTINEL = "__SUPREMA_DIRECT_INTERRUPT__";
+// A message from the bridge may carry a turn that runs under the user's
+// Approvals "Ask": `__SUPREMA_TURN__ {"text": ..., "gate": {task, relay, auth}}`.
+// Tool calls are then asked about in the Suprema app until this turn ends.
+// We also register `<session>#suprema-gate`, whose presence tells the bridge
+// this add-on is new enough to do that.
+const TURN_PREFIX = "__SUPREMA_TURN__";
+const GATE_SUFFIX = "#suprema-gate";
+const GATE_MAX_MS = 30 * 60_000;
 const LOG_PATH = join(tmpdir(), "suprema-direct.log");
 
 function log(msg) {
@@ -60,10 +69,14 @@ export default function (pi) {
   log(`factory invoked; typeof pi=${typeof pi} hasOn=${typeof pi?.on}`);
   let socket = null;
   let inboundBuf = Buffer.alloc(0);
+  let gateTurn = null; // { gate, until } while a bridge-delivered turn runs under Approvals "Ask"
+  let beacon = null;
 
   function disconnect() {
     try { socket && socket.destroy(); } catch {}
     socket = null;
+    try { beacon && beacon.destroy(); } catch {}
+    beacon = null;
   }
 
   function connect(ctx) {
@@ -85,6 +98,18 @@ export default function (pi) {
       ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify(`suprema-direct: broker connect failed: ${em}`, "error");
       return;
     }
+    // Capability beacon on a second connection: registered under
+    // `<session>#suprema-gate`, it only says "this add-on can gate a turn".
+    try {
+      beacon = createConnection(BROKER_SOCK);
+      beacon.on("connect", () => {
+        writeMsg(beacon, { type: "register", session: { name: bareName + GATE_SUFFIX, pid: process.pid, cwd: ctx && ctx.cwd, model: "suprema-gate", status: "online", startedAt: Date.now(), lastActivity: Date.now() } });
+        log(`connect: gate beacon "${bareName}${GATE_SUFFIX}"`);
+      });
+      beacon.on("data", () => {});
+      beacon.on("error", () => { try { beacon && beacon.destroy(); } catch {} beacon = null; });
+      beacon.on("close", () => { beacon = null; });
+    } catch { beacon = null; }
     socket.on("connect", () => {
       writeMsg(socket, {
         type: "register",
@@ -110,7 +135,24 @@ export default function (pi) {
           const fromName = (msg.from && (msg.from.name || msg.from.id)) || "";
           log(`recv message from="${fromName}" text="${String(msg.message.content.text).slice(0, 60)}"`);
           if (typeof fromName === "string" && fromName.startsWith("suprema-bridge")) {
-            const text = String(msg.message.content.text);
+            let text = String(msg.message.content.text);
+            if (text.startsWith(TURN_PREFIX + " ")) {
+              // A turn to run under Approvals "Ask": arm the gate, deliver the real text.
+              let payload = null;
+              try { payload = JSON.parse(text.slice(TURN_PREFIX.length + 1)); } catch { payload = null; }
+              const g = payload && payload.gate;
+              if (!payload || typeof payload.text !== "string" || !g || !g.task || !g.relay) {
+                log("recv unreadable SUPREMA_TURN -> ignored");
+                ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-direct: unreadable gated message - ignored", "error");
+                continue;
+              }
+              // The gate stays armed until the turn that took this text ends (see
+              // message_end / turn_end below); until = backstop.
+              gateTurn = { gate: createGate({ relayUrl: g.relay, taskId: g.task, headers: g.auth || {}, log }), until: Date.now() + GATE_MAX_MS, text: payload.text, consumed: false };
+              log(`recv SUPREMA_TURN task=${g.task} -> approvals on until the turn ends`);
+              ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-direct: this message runs with approvals in the Suprema app", "info");
+              text = payload.text;
+            }
             if (text === INTERRUPT_SENTINEL) {
               // ESC-equivalent: the user pressed Stop in the web. Abort the
               // current agent turn exactly like pressing ESC in the pi TUI.
@@ -145,6 +187,30 @@ export default function (pi) {
     log(`session_shutdown reason=${e && e.reason}`);
     ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify(`suprema-direct: session_shutdown (reason=${(e && e.reason) || "?"})`, "info");
     disconnect();
+  });
+  pi.on("tool_call", async (event) => {
+    if (!gateTurn) return;
+    if (Date.now() > gateTurn.until) { gateTurn = null; return; }
+    const hints = pi.getAllTools().find((t) => t.name === event.toolName)?.annotations;
+    if (!needsApproval(event.toolName, hints)) return;
+    const r = await gateTurn.gate(event.toolName, event.input);
+    if (r.ok) return;
+    return { block: true, reason: r.reason || `${event.toolName} was not approved by the user` };
+  });
+  // "steer" delivers our text into the running turn (or starts a turn when the
+  // window is idle). That turn's end is where approvals stop. A turn that was
+  // already running when the text arrived may end before the text is taken
+  // in: then the gate stays armed for the turn that does take it in.
+  pi.on("message_end", (event) => {
+    if (!gateTurn || gateTurn.consumed) return;
+    const m = event && event.message;
+    if (!m || m.role !== "user") return;
+    const c = m.content;
+    const t = Array.isArray(c) ? c.filter((p) => p && p.type === "text").map((p) => p.text).join("\n") : String(c ?? "");
+    if (t === gateTurn.text) { gateTurn.consumed = true; log("gated text taken into the turn"); }
+  });
+  pi.on("turn_end", () => {
+    if (gateTurn && gateTurn.consumed) { log("turn_end -> approvals off"); gateTurn = null; }
   });
   log("factory handlers registered");
 }
