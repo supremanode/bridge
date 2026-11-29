@@ -71,10 +71,12 @@ The setting lives in the Suprema app (Settings > Approvals) and is sent with eve
 | Claude Code | asks in the app (Approve / Always allow / Deny) | Claude Code's own permission settings; a step that needs a prompt has no terminal to ask in and is refused | `--dangerously-skip-permissions` |
 | pi | asks in the app | no checks (pi has none of its own) | no checks |
 | Codex | `--sandbox read-only` (Codex cannot ask outside its own terminal) | Codex's own sandbox | `--dangerously-bypass-approvals-and-sandbox` |
-| Hermes, OpenClaw | their own settings; they cannot ask through the app | their own settings | Hermes: `--yolo` |
+| Hermes | asks in the app through `hermes acp` (needs the ACP add-on, which the installer adds; `hermes acp --check` tells you) | Hermes's own `approvals.mode`; a request it raises still shows in the app | `HERMES_YOLO_MODE=1`, no question |
+| OpenClaw | asks in the app through `openclaw acp` when its gateway runs and its exec policy asks (a default install runs everything; a fresh install from the app gets `openclaw exec-policy preset cautious`) | OpenClaw's own exec policy; a request it raises still shows in the app | the bridge approves each request for that one step |
 
 - Claude Code asks through a small permission tool (`permission-mcp.mjs`, built on `gate.mjs`) that shows the question in the app and waits up to 4 minutes. No answer, or a relay that cannot be reached, means "not allowed".
 - pi turns started by the bridge load `extension/suprema-approvals`; a message sent into an open pi window goes through `extension/suprema-direct`, which gates that one turn. Restart open pi windows once after updating so the new add-on is loaded.
+- Hermes and OpenClaw speak ACP (Agent Client Protocol) over stdio (`src/acp.ts`, `src/widgetAgent.ts`); their permission requests arrive in the app as Approve / Always allow / Deny, mapped back to the options the agent offered (a choice it did not offer is greyed out). Under Approve, an agent that would run unchecked (Hermes `approvals.mode: off`, OpenClaw's default full policy) does not run; the message says how to change that. The bridge reports what each of them can do per machine (`widgets: 2`, `widgetCaps`) every 4 minutes and after an install.
 - "Always allow" rules are kept in `~/.suprema/bridge/permissions.json`, keyed on the whole command or on the file. The Approvals page in the app lists them per machine and removes them through this bridge.
 - If approvals cannot be set up for a task that needs them, the task is not run.
 

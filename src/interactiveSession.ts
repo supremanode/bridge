@@ -18,6 +18,8 @@
  */
 import { effectiveApprovals, claudeApprovalArgs, codexApprovalArgs } from "./approvals.js";
 import { codexFailure, parseCodexJson } from "./codexReply.js";
+import { runWidgetTurn, type WidgetGate, type WidgetTurn } from "./widgetAgent.js";
+import type { WidgetId } from "./widgets.js";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
@@ -129,7 +131,7 @@ export async function sendToAgent(opts: {
   message: string;
   cwd?: string;
   model?: string;
-  harness?: string;          // "claude-code" | "pi" | "codex"
+  harness?: string;          // "claude-code" | "pi" | "codex" | "hermes" | "openclaw"
   sessionId?: string;        // scanned named session UUID — resume directly into it
   sessionName?: string;      // display name — used for broker delivery to the LIVE process
   pid?: number;              // live process pid — helps broker resolve display→registered name
@@ -188,6 +190,7 @@ export async function sendToAgent(opts: {
     return sendToPi(conv, opts);
   }
   if (conv.runtime === "codex") return sendToCodex(conv, opts);
+  if (conv.runtime === "hermes" || conv.runtime === "openclaw") return sendToWidget(conv, opts);
   return sendToClaude(conv, opts);
 }
 
@@ -438,6 +441,36 @@ async function sendToClaude(conv: AgentConversation, opts: { message: string; mo
 /** Codex: headless. The `codex` CLI resume flag is `--resume <id>`; format mirrors
  *  claude. If `codex` isn't installed, runHeadless fails fast (ENOENT) → a clear
  *  error instead of a hang. */
+/**
+ * Hermes and OpenClaw (Widgets page). The agent keeps a session when its ACP
+ * server is available on the machine, so a typed question can be answered with
+ * the next message; permission requests reach the app like the other gates.
+ * widgetAgent.ts decides per machine what the agent can do and refuses a run
+ * that the user's "ask" setting cannot guarantee.
+ */
+async function sendToWidget(conv: AgentConversation, opts: {
+  message: string; model?: string; taskId?: string; relayUrl?: string; authHeaders?: Record<string, string>; approvals?: string;
+}): Promise<AgentReply> {
+  const mode = effectiveApprovals(opts.approvals);
+  const gate: WidgetGate | null = opts.taskId && opts.relayUrl && opts.authHeaders ? { task: opts.taskId, relay: opts.relayUrl, auth: opts.authHeaders } : null;
+  const done = (answer: string, error: string | undefined, sessionId?: string): AgentReply => {
+    if (sessionId) conv.sessionId = sessionId;
+    conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations();
+    return { answer, error, sessionId };
+  };
+  if (mode === "ask" && !gate) return done("", "Approvals could not be set up, so the message was not run (this bridge has no relay task to ask through).");
+  let r: WidgetTurn;
+  try {
+    r = await runWidgetTurn({
+      id: conv.runtime as WidgetId, cwd: conv.cwd, prompt: opts.message, sessionId: conv.sessionId,
+      model: opts.model, approvals: mode, gate // also under "machine": a request the agent raises has no terminal to ask in, so it shows in the app,
+    });
+  } catch (e) {
+    r = { answer: "", error: String((e as Error)?.message ?? e).slice(0, 400) };
+  }
+  return done(r.answer || "", r.error, r.sessionId);
+}
+
 async function sendToCodex(conv: AgentConversation, opts: { message: string; model?: string; approvals?: string }): Promise<AgentReply> {
   const modelArgs = opts.model ? ["-m", opts.model] : [];
   const resumeArgs = (conv.sessionId) ? ["--resume", conv.sessionId] : [];

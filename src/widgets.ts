@@ -1,11 +1,14 @@
 /**
- * Widgets: install, update and remove Hermes and OpenClaw on this machine, and
- * run them for tasks. Only the fixed recipes below ever run; the relay sends a
- * widget id and an action name, never a command. Commands were checked against
- * Hermes 2026.9.24 and OpenClaw 2026.11.10 on 26 Nov 2026.
+ * Widgets: install, update and remove Hermes and OpenClaw on this machine.
+ * Running them for a task lives in widgetAgent.ts. Only the fixed recipes
+ * below ever run; the relay sends a widget id and an action name, never a
+ * command. Commands were checked against Hermes 2026.9.24 and OpenClaw
+ * 2026.11.10 on 26 Nov 2026 (question channels re-checked on 29 Nov 2026).
  *
- * Nothing here starts a gateway or opens a port: both agents run headless, one
- * turn per task. No third-party skills are installed.
+ * Nothing here starts a gateway or opens a port. Two optional steps make the
+ * agents able to ask in the app: Hermes gets its ACP add-on, and a FRESH
+ * OpenClaw install gets the "cautious" exec policy (an existing policy is
+ * never changed). No third-party skills are installed.
  */
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -27,14 +30,22 @@ export function widgetBin(id: WidgetId): string | null {
   return existsSync(local) ? local : null;
 }
 
-type Step = [cmd: string, args: string[]];
-function recipe(id: WidgetId, action: Exclude<WidgetAction, "status">, bin: string | null): Step[] {
+/** [command, args, optional?]: an optional step may fail without failing the action. */
+type Step = [cmd: string, args: string[], optional?: boolean];
+
+/** Hermes' question channel (ACP) is an extra of its own venv; without it Hermes can only run one-shot. */
+const HERMES_ACP: Step = ["bash", ["-c", 'cd "$HOME/.hermes/hermes-agent" && ./venv/bin/python -c "import pm; pm.sync_venv([\"acp\"], explicit=True)"'], true];
+
+/** OpenClaw's exec policy that asks before a command it does not allow by itself (needs the gateway running to ask). */
+const OPENCLAW_CAUTIOUS: Step = ["openclaw", ["exec-policy", "preset", "cautious"], true];
+
+function recipe(id: WidgetId, action: Exclude<WidgetAction, "status">, bin: string | null, fresh: boolean): Step[] {
   if (id === "hermes") {
-    if (action === "install") return [["bash", ["-c", "set -o pipefail; curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive --skip-browser --skip-computer-use"]]];
+    if (action === "install") return [["bash", ["-c", "set -o pipefail; curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive --skip-browser --skip-computer-use"]], HERMES_ACP];
     if (!bin) return [];
-    return action === "update" ? [[bin, ["update", "--yes"]]] : [[bin, ["uninstall", "--yes"]]]; // keeps ~/.hermes data
+    return action === "update" ? [[bin, ["update", "--yes"]], HERMES_ACP] : [[bin, ["uninstall", "--yes"]]]; // keeps ~/.hermes data
   }
-  if (action === "install") return [["npm", ["install", "-g", `openclaw@${OPENCLAW_VERSION}`, "--no-audit", "--no-fund"]], ["openclaw", ["setup", "--baseline"]]];
+  if (action === "install") return [["npm", ["install", "-g", `openclaw@${OPENCLAW_VERSION}`, "--no-audit", "--no-fund"]], ["openclaw", ["setup", "--baseline"]], ...(fresh ? [OPENCLAW_CAUTIOUS] : [])];
   if (!bin) return [];
   return action === "update"
     ? [[bin, ["update", "--yes", "--no-restart"]]]
@@ -61,14 +72,16 @@ export async function runWidget(widget: string, action: string): Promise<WidgetR
   let log = "";
   let ok = true;
   if (action !== "status") {
-    const steps = recipe(id, action as Exclude<WidgetAction, "status">, widgetBin(id));
+    const fresh = id === "openclaw" && !existsSync(join(homedir(), ".openclaw", "openclaw.json"));
+    const steps = recipe(id, action as Exclude<WidgetAction, "status">, widgetBin(id), fresh);
     if (!steps.length) { log = `${id} is not installed.`; ok = false; }
-    for (const [cmd, args] of steps) {
+    for (const [cmd, args, optional] of steps) {
       try {
         const { stdout, stderr } = await run(cmd, args, { timeout: 15 * 60_000, maxBuffer: 20 * 1024 * 1024, env: { ...process.env, TERM: "dumb", CI: "1" } });
         log += `$ ${cmd} ${args.join(" ")}\n${stdout}${stderr}`;
       } catch (e: any) {
         log += `$ ${cmd} ${args.join(" ")}\n${e.stdout ?? ""}${e.stderr ?? ""}${e.message ?? ""}`;
+        if (optional) { log += "\n(optional step failed; the agent still works, but it may not be able to ask in the app)\n"; continue; }
         ok = false;
         break;
       }
@@ -76,15 +89,4 @@ export async function runWidget(widget: string, action: string): Promise<WidgetR
   }
   const v = await version(id);
   return { widget: id, installed: v !== null, version: v, log: log.slice(-6000), ok };
-}
-
-/** Headless, one-turn command for a task. Approval mode "all" lets Hermes run
- *  without its dangerous-command prompt; otherwise each agent's own defaults
- *  apply, which refuse dangerous commands in headless runs. OpenClaw has no
- *  per-run switch, so its own exec policy on the machine always decides. */
-export function widgetTaskArgs(id: WidgetId, prompt: string, approvals: string, model?: string): { bin: string; args: string[] } | null {
-  const bin = widgetBin(id);
-  if (!bin) return null;
-  if (id === "hermes") return { bin, args: ["-z", prompt, ...(model ? ["-m", model] : []), ...(approvals === "all" ? ["--yolo"] : [])] };
-  return { bin, args: ["agent", "exec", ...(model ? ["--model", model] : []), prompt] };
 }

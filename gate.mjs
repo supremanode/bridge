@@ -96,18 +96,18 @@ export function describeInput(toolName, input) {
 }
 
 /**
+ * Ask one question in the app and wait for the answer.
  * @param {{ relayUrl: string, taskId: string, headers?: Record<string,string>, log?: (m: string) => void,
  *           waitMs?: number, pollMs?: number, fetchImpl?: typeof fetch }} o
- * @returns {(toolName: string, input: unknown) => Promise<{ ok: boolean, choice?: string, remembered?: boolean, reason?: string }>}
+ * @returns {(question: string, extra?: Record<string, unknown>) => Promise<"approve" | "always" | "deny" | "timeout">}
+ *   The relay parks one question per task, so questions raised together wait their turn.
  */
-export function createGate(o) {
+export function createAsk(o) {
   const { relayUrl, taskId, log = () => {}, waitMs = MAX_WAIT_MS, pollMs = POLL_MS, fetchImpl = fetch } = o;
   const auth = { "content-type": "application/json", ...(o.headers || {}) };
 
-  async function ask(toolName, input) {
-    const q = { question: `Allow ${toolName}?`, options: [...OPTIONS], allowCustom: false, kind: "permission" };
-    const detail = describeInput(toolName, input);
-    if (detail) q.question += `\n${detail}`;
+  async function post(question, extra) {
+    const q = { question, options: [...OPTIONS], allowCustom: false, kind: "permission", ...(extra || {}) };
     const r = await fetchImpl(`${relayUrl}/v1/agent-question/${taskId}`, { method: "POST", headers: auth, body: JSON.stringify({ question: q }) });
     if (!r.ok) throw new Error(`agent-question ${r.status}`);
   }
@@ -130,28 +130,53 @@ export function createGate(o) {
     return "timeout";
   }
 
-  // The relay parks one question per task: calls that arrive together wait their turn.
   let chain = Promise.resolve();
-  return function decide(toolName, input) {
+  return function askOnce(question, extra) {
     const run = async () => {
-      const key = cacheKey(toolName, input);
-      if (key && readRules()[key] === "allow") return { ok: true, remembered: true };
       try {
-        await ask(toolName, input);
+        await post(question, extra);
         const choice = await wait();
-        if (choice === "always" && key) { const rules = readRules(); rules[key] = "allow"; writeRules(rules); }
-        log(`${choice}: ${key || toolName}`);
-        if (choice === "timeout") return { ok: false, reason: "No answer came from the Suprema app in time, so this step was not run." };
-        return { ok: choice !== "deny", choice };
+        log(`${choice}: ${question.split("\n")[0]}`);
+        return choice;
       } catch (e) {
         // Relay unreachable -> not allowed. Never silently allow.
         const reason = `approval gate failed: ${String(e?.message || e).slice(0, 160)}`;
         log(reason);
-        return { ok: false, reason };
+        throw Object.assign(new Error(reason), { gate: true });
       }
     };
     const next = chain.then(run, run);
     chain = next.catch(() => {});
     return next;
+  };
+}
+
+/**
+ * The gate for one task: decides tool calls of Claude Code and pi.
+ * @param {{ relayUrl: string, taskId: string, headers?: Record<string,string>, log?: (m: string) => void,
+ *           waitMs?: number, pollMs?: number, fetchImpl?: typeof fetch }} o
+ * @returns {(toolName: string, input: unknown) => Promise<{ ok: boolean, choice?: string, remembered?: boolean, reason?: string }>}
+ */
+export function createGate(o) {
+  const { log = () => {} } = o;
+  const askOnce = createAsk(o);
+  return function decide(toolName, input) {
+    const key = cacheKey(toolName, input);
+    if (key && readRules()[key] === "allow") return Promise.resolve({ ok: true, remembered: true });
+    const detail = describeInput(toolName, input);
+    const run = async () => {
+      try {
+        const question = `Allow ${toolName}?${detail ? `\n${detail}` : ""}`;
+        const choice = await askOnce(question);
+        log(`${choice}: ${key || toolName}`);
+        if (choice === "always" && key) { const rules = readRules(); rules[key] = "allow"; writeRules(rules); }
+        if (choice === "timeout") return { ok: false, reason: "No answer came from the Suprema app in time, so this step was not run." };
+        return { ok: choice !== "deny", choice };
+      } catch (e) {
+        const m = String(e?.message || e).slice(0, 180);
+        return { ok: false, reason: m.startsWith("approval gate failed:") ? m : `approval gate failed: ${m}` };
+      }
+    };
+    return run();
   };
 }

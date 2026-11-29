@@ -24,7 +24,8 @@ import { sendToAgent, forgetConversation } from "./interactiveSession.js";
 import { listRules, removeRule } from "../gate.mjs";
 import { sendViaBroker } from "./brokerClient.js";
 import { SendGate, sessionSignature, interruptInterval } from "./idle.js";
-import { runWidget, widgetTaskArgs, WIDGET_IDS } from "./widgets.js";
+import { runWidget } from "./widgets.js";
+import { cachedWidgetCaps, refreshWidgetCaps } from "./widgetAgent.js";
 import { effectiveApprovals } from "./approvals.js";
 
 const VERSION = "0.0.1";
@@ -160,7 +161,7 @@ async function runOneShot(task: any, cwd?: string): Promise<HarnessResult> {
     return { answer: r.answer, error: r.error, usage: r.usage };
   } finally { forgetConversation(conversationId); }
 }
-const APPROVAL_HARNESSES = new Set(["claude-code", "codex", "pi"]);
+const APPROVAL_HARNESSES = new Set(["claude-code", "codex", "pi", "hermes", "openclaw"]);
 
 /** Parse claude-code stream-json NDJSON → { answer, usage }. */
 function parseStreamJson(stdout: string): { answer: string; usage?: { inputTokens: number; outputTokens: number } } {
@@ -298,7 +299,8 @@ function authHeaders(): Record<string, string> {
       platform: process.platform,
       harnesses: detectedHarnessNames,
       sessionCount: lastSessionCount,
-      widgets: 1, // this bridge can install and run Hermes / OpenClaw (Widgets page)
+      widgets: 2, // 1: install and run Hermes / OpenClaw; 2: they can ask in the app, capabilities below
+      widgetCaps: cachedWidgetCaps() ?? undefined, // what Hermes / OpenClaw can do on this machine
       approvals: 2, // 1: Claude Code asks in the app; 2: also pi, Codex modes, saved rules below
       approvalRules: listRules(),
       label: capLabel,
@@ -547,6 +549,7 @@ async function processTask(task: any): Promise<void> {
     console.log(`  🧩 widget ${req.widget} ${req.action}`);
     const r = await runWidget(String(req.widget), String(req.action));
     detectedHarnessNames = (await detectHarnesses()).map((h) => h.name);
+    refreshWidgetCaps(); // an install, update or remove changes what the agents can do
     await postAnswer(task.id, { answer: JSON.stringify(r), error: r.ok ? undefined : `${req.widget} ${req.action} failed` });
     return;
   }
@@ -561,19 +564,6 @@ async function processTask(task: any): Promise<void> {
     const error = known ? undefined : req.action === "remove" ? "rule not found" : `unknown approvals action: ${req.action}`;
     console.log(`  approvals ${req.action} ${key} -> ${error ?? "removed"}`);
     await postAnswer(task.id, { answer: JSON.stringify({ ok: !error, rules: listRules() }), error });
-    return;
-  }
-  // Hermes and OpenClaw: one headless turn per message (no resume yet).
-  if (WIDGET_IDS.includes(task.harness)) {
-    const cmd = widgetTaskArgs(task.harness, task.prompt, effectiveApprovals(task.approvals), task.model);
-    if (!cmd) { await postAnswer(task.id, { answer: "", error: `${task.harness} is not installed on this machine. Install it from the Widgets page.` }); return; }
-    try {
-      const { stdout } = await run(cmd.bin, cmd.args, { cwd: task.cwd || process.cwd(), timeout: 10 * 60_000, maxBuffer: 10 * 1024 * 1024, env: { ...process.env, TERM: "dumb" } });
-      await postAnswer(task.id, { answer: stdout.trim() || "(no answer)", model: task.model });
-    } catch (e: any) {
-      const hint = e.killed ? " It timed out: check that a model is set up on this machine (hermes setup / openclaw onboard)." : "";
-      await postAnswer(task.id, { answer: (e.stdout ?? "").trim(), error: `${task.harness} failed.${hint} ${String(e.stderr ?? e.message ?? "").slice(-300)}` });
-    }
     return;
   }
   // (History is no longer a task — the bridge pushes each session's JSONL tail to
@@ -710,6 +700,9 @@ async function main(): Promise<void> {
   const detected = await detectHarnesses();
   detectedHarnessNames = detected.map((h) => h.name);
   console.log(`  harnesses detected: ${detectedHarnessNames.join(", ") || "none"}`);
+  // What Hermes / OpenClaw can do here (installed, can ask) is probed in the background and reported with every poll.
+  refreshWidgetCaps();
+  setInterval(() => refreshWidgetCaps(), 4 * 60_000);
 
   // Warm the JSONL history index on startup (~2-25s, once) so the FIRST history
   // request is instant (8ms warm vs 25s+ cold). Without this the first user who

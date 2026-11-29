@@ -10,6 +10,15 @@ export declare function listRules(limit?: number): Array<{ key: string; tool: st
 export declare function removeRule(key: string): boolean;
 export declare function clearRules(): void;
 export declare function describeInput(toolName: string, input: unknown): string;
+export declare function createAsk(o: {
+  relayUrl: string;
+  taskId: string;
+  headers?: Record<string, string>;
+  log?: (m: string) => void;
+  waitMs?: number;
+  pollMs?: number;
+  fetchImpl?: typeof fetch;
+}): (question: string, extra?: Record<string, unknown>) => Promise<"approve" | "always" | "deny" | "timeout">;
 export declare function createGate(o: {
   relayUrl: string;
   taskId: string;
