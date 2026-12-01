@@ -113,7 +113,7 @@ BRIDGE_ID="${BRIDGE_ID:-$(hostname)-$(date +%s | tail -c 5)}"
 if [[ -z "$PAIR_KEY" ]] && { : </dev/tty; } 2>/dev/null; then
   echo ""
   echo "  To link this machine to your account, paste a bridge key from the app"
-  echo "  (Settings > Security > Bridge Keys > Generate key). Press Enter to skip."
+  echo "  (Settings > Machines > Generate key). Press Enter to skip."
   read -r -p "  Bridge key: " PAIR_KEY </dev/tty || PAIR_KEY=""
 fi
 
