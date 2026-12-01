@@ -348,8 +348,12 @@ async function pushSessions(): Promise<void> {
  *  bridge PUSHES OUT (no inbound tunnel needed — the relay→bridge Tailscale
  *  path is dead), the relay serves from a hot cache. Reads become ~1ms.
  *  Bounded cost: ~10 sessions × 5ms (warm JSONL index) = 50ms per push. */
+const historySig = new Map<string, string>();
 async function pushHistory(): Promise<void> {
   try {
+    // Changed sessions go out every 3s (the app re-reads an open chat from the
+    // relay cache, so this is how fast new agent output shows up); the full set
+    // is re-sent every 60s because the relay drops a cached session after 2 min.
     const { listBrokerSessions } = await import("./brokerClient.js");
     const { readSessionHistory } = await import("./historyLoader.js");
     const sessions = await listBrokerSessions().catch(() => [] as any[]);
@@ -367,14 +371,20 @@ async function pushHistory(): Promise<void> {
       } catch { /* skip unreadable */ }
     }
     if (!history.length) return;
-    const sig = JSON.stringify(history);
-    if (!gate.history.shouldSend(sig, 60_000)) return; // relay keeps it 2 minutes
+    const sigOf = (h: { sessionName: string; messages: any[] }) => `${h.messages.length}:${JSON.stringify(h.messages[h.messages.length - 1] ?? null)}`;
+    const fullSig = JSON.stringify(history.map(sigOf));
+    const sendAll = gate.history.shouldSend(fullSig, 60_000); // relay keeps it 2 minutes
+    const payload = sendAll ? history : history.filter((h) => historySig.get(h.sessionName) !== sigOf(h));
+    if (!payload.length) return;
     const r = await relayFetch(`${RELAY_URL}/v1/bridge-history`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ history }),
+      body: JSON.stringify({ history: payload }),
     });
-    if (r.ok) gate.history.sent(sig);
+    if (r.ok) {
+      gate.history.sent(fullSig);
+      for (const h of payload) historySig.set(h.sessionName, sigOf(h));
+    }
   } catch { /* best-effort — relay may be temporarily unreachable */ }
 }
 
@@ -762,8 +772,8 @@ async function main(): Promise<void> {
   // history-push loop — option B: the bridge pushes the live history tail every
   // 15s so the relay can serve /v1/agent-history from a hot cache (no task queue).
   // Runs after the index is warm so each readSessionHistory is ~5ms.
-  setTimeout(() => { pushHistory().catch(() => {}); }, 8_000);
-  setInterval(() => { pushHistory().catch(() => {}); }, 15_000);
+  setTimeout(() => { pushHistory().catch(() => {}); }, 2_000);
+  setInterval(() => { pushHistory().catch(() => {}); }, 3_000);
 }
 
 main();

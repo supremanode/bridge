@@ -16,7 +16,7 @@ Suprema Node is a mobile-first control plane for AI coding agents. The bridge ru
 
 ## Install
 
-Create a key in the app (Settings > Security > Bridge Keys > Generate key) and run the one-line command it
+Create a key in the app (Settings > Machines > Generate key) and run the one-line command it
 shows. The `--pair` token carries the relay address and the key, so nothing needs to be typed:
 
 ```bash
@@ -83,6 +83,25 @@ The setting lives in the Suprema app (Settings > Approvals) and is sent with eve
 - Hermes and OpenClaw speak ACP (Agent Client Protocol) over stdio (`src/acp.ts`, `src/widgetAgent.ts`); their permission requests arrive in the app as Approve / Always allow / Deny, mapped back to the options the agent offered (a choice it did not offer is greyed out). Under Approve, an agent that would run unchecked (Hermes `approvals.mode: off`, OpenClaw's default full policy) does not run; the message says how to change that. The bridge reports what each of them can do per machine (`widgets: 2`, `widgetCaps`) every 4 minutes and after an install.
 - "Always allow" rules are kept in `~/.suprema/bridge/permissions.json`, keyed on the whole command or on the file. The Approvals page in the app lists them per machine and removes them through this bridge.
 - If approvals cannot be set up for a task that needs them, the task is not run.
+
+## Uninstall
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/supremanode/bridge/main/uninstall.sh | bash
+```
+
+Or by hand. The bridge is one folder, one service and one link:
+
+1. Stop it. Linux with systemd: `systemctl --user disable --now suprema-bridge.service`, then remove
+   `~/.config/systemd/user/suprema-bridge.service` and run `systemctl --user daemon-reload`.
+   macOS or WSL: `pkill -f "$HOME/.suprema/bridge/dist/index.js"`.
+2. Remove the folder: `rm -rf ~/.suprema/bridge`. This deletes the key (`.env`) and your approval rules
+   (`permissions.json`) too.
+3. Remove the pi add-on link: `rm -f ~/.pi/agent/extensions/suprema-direct`, then restart open pi windows.
+4. In the app: Settings > Machines > revoke the key this machine used, and Networks > Remove the machine.
+
+Your agents and their sessions are not touched. Claude Code's permission tool is started by the bridge for
+each run, so nothing was added to your Claude Code settings.
 
 ## License
 
