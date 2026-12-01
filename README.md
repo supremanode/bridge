@@ -16,11 +16,15 @@ Suprema Node is a mobile-first control plane for AI coding agents. The bridge ru
 
 ## Install
 
+Create a key in the app (Settings > Security > Bridge Keys > Generate key) and run the one-line command it
+shows. The `--pair` token carries the relay address and the key, so nothing needs to be typed:
+
 ```bash
-curl -fsSL https://supremanode.com/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/supremanode/bridge/main/install.sh | bash -s -- --pair <token from the app>
 ```
 
-Or from source:
+Without a token the installer asks for a bridge key (Enter skips; the bridge runs but is not linked until
+`BRIDGE_KEY` is added to `~/.suprema/bridge/.env`). Or from source:
 
 ```bash
 git clone https://github.com/supremanode/bridge.git

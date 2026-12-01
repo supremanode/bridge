@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Suprema Node — bridge installer.
 #
-# Usage:  curl -fsSL https://supremanode.com/install.sh | bash
-#    or:  curl -fsSL https://raw.githubusercontent.com/supremanode/bridge/main/install.sh | bash
+# Usage:  curl -fsSL https://raw.githubusercontent.com/supremanode/bridge/main/install.sh | bash
+#        (add:  -s -- --pair <token from the app>  to skip every question)
 #    or:  ./install.sh [--relay URL] [--branch main]
 #
 # What this does:
@@ -113,7 +113,7 @@ BRIDGE_ID="${BRIDGE_ID:-$(hostname)-$(date +%s | tail -c 5)}"
 if [[ -z "$PAIR_KEY" ]] && { : </dev/tty; } 2>/dev/null; then
   echo ""
   echo "  To link this machine to your account, paste a bridge key from the app"
-  echo "  (Settings > Machines > Create key). Press Enter to skip."
+  echo "  (Settings > Security > Bridge Keys > Generate key). Press Enter to skip."
   read -r -p "  Bridge key: " PAIR_KEY </dev/tty || PAIR_KEY=""
 fi
 
@@ -190,4 +190,4 @@ echo "  Add a coding agent so it can run tasks, e.g.:"
 echo "    npm i -g @anthropic-ai/claude-code   # or: codex, opencode, pi"
 echo "╚═══════════════════════════════════════════════════════════════╝"
 echo ""
-echo "  Open https://app.supremanode.com: this machine (id: $BRIDGE_ID) appears under Machines."
+echo "  Open https://app.supremanode.com: this machine (id: $BRIDGE_ID) appears on the Networks page."
