@@ -28,6 +28,13 @@ import { runWidget } from "./widgets.js";
 import { cachedWidgetCaps, refreshWidgetCaps } from "./widgetAgent.js";
 import { effectiveApprovals } from "./approvals.js";
 
+// Load <bridge>/.env (written by install.sh) so a manual `pnpm start` uses the
+// same relay + key as the systemd service. Existing env vars win.
+{
+  const envPath = new URL("../.env", import.meta.url);
+  try { (process as any).loadEnvFile?.(envPath); } catch { /* no .env: flags/env only */ }
+}
+
 const VERSION = "0.0.1";
 
 // Idle traffic: send only what changed (see idle.ts).
