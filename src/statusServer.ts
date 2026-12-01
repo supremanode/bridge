@@ -62,6 +62,25 @@ async function detectTailscale(): Promise<{ ip: string | null; name: string | nu
   }
 }
 
+export interface TailnetPeer { hostname: string; tailscaleIp: string; online: boolean; os?: string }
+
+/** Machines on this machine's Tailscale or Headscale network (same CLI for both). Empty without the CLI. */
+export async function listTailnetPeers(): Promise<TailnetPeer[]> {
+  try {
+    const { stdout } = await run("tailscale", ["status", "--json"], { timeout: 3000, maxBuffer: 8 * 1024 * 1024 });
+    const d = JSON.parse(stdout);
+    const nodes = [d.Self, ...Object.values(d.Peer ?? {})].filter(Boolean) as any[];
+    return nodes.slice(0, 200).map((n, i) => ({
+      hostname: String(n.HostName || n.DNSName || "unknown").slice(0, 80),
+      tailscaleIp: String(n.TailscaleIPs?.[0] || ""),
+      online: i === 0 || n.Online === true,
+      os: n.OS ? String(n.OS).slice(0, 20) : undefined,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 async function getLanIp(): Promise<string | null> {
   const ifs = os.networkInterfaces();
   for (const [name, addrs] of Object.entries(ifs)) {

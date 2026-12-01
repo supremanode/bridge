@@ -17,7 +17,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startStatusServer, getStatus, getApiInfo } from "./statusServer.js";
+import { startStatusServer, getStatus, getApiInfo, listTailnetPeers, type TailnetPeer } from "./statusServer.js";
 import { detectHarnesses } from "./harnessDetect.js";
 import { discoverSessions } from "./sessionDiscovery.js";
 import { sendToAgent, forgetConversation } from "./interactiveSession.js";
@@ -25,6 +25,7 @@ import { listRules, removeRule } from "../gate.mjs";
 import { sendViaBroker } from "./brokerClient.js";
 import { SendGate, sessionSignature, interruptInterval } from "./idle.js";
 import { runWidget } from "./widgets.js";
+import { hasAttachments, resolveAttachments, sweepAttachments } from "./attachments.js";
 import { cachedWidgetCaps, refreshWidgetCaps } from "./widgetAgent.js";
 import { effectiveApprovals } from "./approvals.js";
 
@@ -324,18 +325,22 @@ function authHeaders(): Record<string, string> {
  * every 10s. Kept off the poll header — base64 of 200 sessions is ~70KB and
  * blows Cloudflare's ~8KB header limit (431 errors). The relay caches this per
  * bridge and serves /api/sessions from it. */
+let tailnet: TailnetPeer[] = [];
+let tailnetAt = 0;
 async function pushSessions(): Promise<void> {
   try {
     const sessions = await discoverSessions();
     lastSessionCount = sessions.length;
+    // The machines on this machine's tailnet, refreshed once a minute.
+    if (Date.now() - tailnetAt > 60_000) { tailnetAt = Date.now(); tailnet = await listTailnetPeers(); }
     // Unchanged lists are only refreshed now and then. A running task blocks the
     // long-poll, so this push is also what keeps the bridge "online" (30s).
-    const sig = sessionSignature(sessions);
+    const sig = sessionSignature(sessions) + JSON.stringify(tailnet);
     if (!gate.sessions.shouldSend(sig, activeTasks > 0 ? 20_000 : 60_000)) return;
     const r = await relayFetch(`${RELAY_URL}/v1/bridge-sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ sessions }),
+      body: JSON.stringify({ sessions, tailnet }),
     });
     if (r.ok) gate.sessions.sent(sig);
   } catch { /* best-effort — relay may be temporarily unreachable */ }
@@ -544,6 +549,10 @@ async function tick(): Promise<void> {
   if (!task) return;
   console.log(`▶ claimed task ${task.id} (harness=${task.harness}, user=${task.userId}${task.conversationId ? `, conv=${task.conversationId}` : ""})`);
   await claim(task.id);
+  // Files dropped into the chat land on this machine first; control tasks (__x__) carry none.
+  if (!String(task.harness).startsWith("__") && typeof task.prompt === "string" && hasAttachments(task.prompt)) {
+    task.prompt = await resolveAttachments(task.prompt, (id) => relayFetch(`${RELAY_URL}/v1/bridge-files/${id}`, { headers: authHeaders() }));
+  }
 
   // Heartbeat: keep the relay's task-timeout timer from firing while we work.
   const hb = setInterval(() => { claim(task.id).catch(() => {}); }, HEARTBEAT_MS);
@@ -761,6 +770,8 @@ async function main(): Promise<void> {
   // stay under Cloudflare's header size limit).
   pushSessions().catch(() => {});
   setInterval(() => { pushSessions().catch(() => {}); }, 10_000);
+  sweepAttachments();
+  setInterval(() => sweepAttachments(), 6 * 3_600_000);
   // interrupt loop — fast poll so Stop/ESC reaches the live session quickly.
   // Every 1.5s while a task runs or ran in the last 5 minutes, else every 15s.
   let lastInterruptPoll = 0;
