@@ -24,10 +24,10 @@
 // Diagnostics: every step logs to /tmp/suprema-direct.log so we can read the
 // truth after /reload regardless of TUI toast rendering.
 import { createConnection } from "node:net";
-import { existsSync, appendFileSync } from "node:fs";
+import { existsSync, appendFileSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
-import { createGate, needsApproval } from "../../gate.mjs";
+import { join, dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const BROKER_SOCK = process.env.PI_BROKER_SOCK || join(homedir(), ".pi/agent/intercom/broker.sock");
 const DIRECT_SUFFIX = "#suprema-direct";
@@ -48,6 +48,26 @@ const LOG_PATH = join(tmpdir(), "suprema-direct.log");
 
 function log(msg) {
   try { appendFileSync(LOG_PATH, `${new Date().toISOString()} ${msg}\n`); } catch { /* best-effort */ }
+}
+
+// gate.mjs lives two directories up (apps/bridge/). install-extension.mjs symlinks
+// this folder into ~/.pi/agent/extensions/, and pi <= 1.5 hands jiti the SYMLINK
+// path, so a static `import "../../gate.mjs"` resolved to ~/.pi/agent/gate.mjs
+// and failed the whole extension ("Cannot find module '../../gate.mjs'").
+// Resolve it from the real location of this file instead. Loaded lazily (no
+// top-level await: jiti's CJS transform can't do that) and cached.
+let gateReady = null;
+function loadGate() {
+  if (!gateReady) {
+    const here = dirname(realpathSync(fileURLToPath(import.meta.url)));
+    const gatePath = resolve(here, "..", "..", "gate.mjs");
+    gateReady = import(pathToFileURL(gatePath).href).catch((e) => {
+      gateReady = null;
+      log(`loadGate: import of ${gatePath} failed: ${e && e.message ? e.message : e}`);
+      throw e;
+    });
+  }
+  return gateReady;
 }
 
 function writeMsg(sock, obj) {
@@ -147,11 +167,24 @@ export default function (pi) {
                 continue;
               }
               // The gate stays armed until the turn that took this text ends (see
-              // message_end / turn_end below); until = backstop.
-              gateTurn = { gate: createGate({ relayUrl: g.relay, taskId: g.task, headers: g.auth || {}, log }), until: Date.now() + GATE_MAX_MS, text: payload.text, consumed: false };
+              // message_end / turn_end below); until = backstop. The gate module
+              // loads asynchronously, so this handler stays synchronous and the
+              // text is delivered once the gate is armed.
               log(`recv SUPREMA_TURN task=${g.task} -> approvals on until the turn ends`);
               ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-direct: this message runs with approvals in the Suprema app", "info");
-              text = payload.text;
+              const deliver = (mod) => {
+                gateTurn = { gate: mod.createGate({ relayUrl: g.relay, taskId: g.task, headers: g.auth || {}, log }), until: Date.now() + GATE_MAX_MS, text: payload.text, consumed: false };
+                try { pi.sendUserMessage(payload.text, { deliverAs: "steer" }); }
+                catch (e) {
+                  const em = e && e.message ? e.message : String(e);
+                  log(`sendUserMessage threw: ${em}`);
+                  ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify(`suprema-direct: delivery failed: ${em}`, "error");
+                }
+              };
+              loadGate().then(deliver, (e) => {
+                ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify(`suprema-direct: approvals gate unavailable: ${e && e.message ? e.message : e}`, "error");
+              });
+              continue;
             }
             if (text === INTERRUPT_SENTINEL) {
               // ESC-equivalent: the user pressed Stop in the web. Abort the
@@ -191,8 +224,9 @@ export default function (pi) {
   pi.on("tool_call", async (event) => {
     if (!gateTurn) return;
     if (Date.now() > gateTurn.until) { gateTurn = null; return; }
+    const gate = await loadGate();
     const hints = pi.getAllTools().find((t) => t.name === event.toolName)?.annotations;
-    if (!needsApproval(event.toolName, hints)) return;
+    if (!gate.needsApproval(event.toolName, hints)) return;
     const r = await gateTurn.gate(event.toolName, event.input);
     if (r.ok) return;
     return { block: true, reason: r.reason || `${event.toolName} was not approved by the user` };
