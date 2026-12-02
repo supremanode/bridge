@@ -13,8 +13,17 @@
  * Listens on BRIDGE_API_PORT (default 9765 — 9764 is taken by pi). Auto-increments
  * on EADDRINUSE. Reports the actual port via the `onReady` callback so the
  * bridge can register it with the relay for web discovery.
+ *
+ * SECURITY (audit 2026-12-02): /api/history reads local session files and
+ * /api/send injects a prompt into a LIVE agent session. The server used to
+ * bind 0.0.0.0 with wildcard CORS and no authentication, so any device on the
+ * LAN — or any web page open in a browser on that LAN — could type into the
+ * user's coding agent. Now: binds 127.0.0.1 unless BRIDGE_API_HOST is set,
+ * sends no CORS headers, and /api/history + /api/send answer 401 unless the
+ * request carries `Authorization: Bearer <BRIDGE_API_TOKEN>` (set in .env).
  */
 import http from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -176,14 +185,29 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+/** Interface the bridge API binds. Loopback by default; set BRIDGE_API_HOST
+ *  (for example to a tailnet address) only together with BRIDGE_API_TOKEN. */
+export const API_HOST = (process.env.BRIDGE_API_HOST || "127.0.0.1").trim() || "127.0.0.1";
+/** Shared secret for /api/history and /api/send (no browser client exists for
+ *  them). Empty = those two routes stay closed. */
+export const API_TOKEN = (process.env.BRIDGE_API_TOKEN || "").trim();
+
+/** Constant-time bearer check; false when no token is configured. */
+export function isAuthorized(authorization: string | string[] | undefined, token: string = API_TOKEN): boolean {
+  if (!token) return false;
+  const h = Array.isArray(authorization) ? authorization[0] : authorization;
+  const m = h ? /^Bearer\s+(.+)$/.exec(h) : null;
+  if (!m) return false;
+  const a = Buffer.from(m[1]), b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 /** Start the status + direct API server. onReady(actualPort) is called once
  *  listening so the bridge can report the API URL to the relay. */
 export function startStatusServer(bridgeId: string, port: number, onReady?: (actualPort: number) => void): void {
   _bridgeId = bridgeId;
   const server = http.createServer(async (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    // No CORS: nothing in a browser talks to this server (audit 2026-12-02).
     if (req.method === "OPTIONS") { res.statusCode = 204; res.end(); return; }
 
     const url = new URL(req.url || "/", `http://localhost:${port}`);
@@ -191,6 +215,11 @@ export function startStatusServer(bridgeId: string, port: number, onReady?: (act
 
     try {
       // ── Direct history (the instant path — reads JSONL locally, no relay) ──
+      if ((path === "/api/history" || path === "/api/send") && !isAuthorized(req.headers.authorization)) {
+        res.statusCode = 401; res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
       if (path === "/api/history" && req.method === "GET") {
         const { readSessionHistory } = await import("./historyLoader.js");
         const session = url.searchParams.get("session") || "";
@@ -258,9 +287,9 @@ export function startStatusServer(bridgeId: string, port: number, onReady?: (act
   // is the primary path now.
   let tryPort = port;
   const tryListen = () => {
-    server.listen(tryPort, "0.0.0.0", () => {
+    server.listen(tryPort, API_HOST, () => {
       _apiPort = tryPort;
-      console.log(`  bridge API: http://0.0.0.0:${tryPort}/api/{history,send,status}`);
+      console.log(`  bridge API: http://${API_HOST}:${tryPort}/api/{history,send,status} (history/send need BRIDGE_API_TOKEN)`);
       onReady?.(tryPort);
     });
   };
