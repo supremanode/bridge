@@ -354,6 +354,18 @@ async function pushSessions(): Promise<void> {
  *  path is dead), the relay serves from a hot cache. Reads become ~1ms.
  *  Bounded cost: ~10 sessions × 5ms (warm JSONL index) = 50ms per push. */
 const historySig = new Map<string, string>();
+/** Serialise the history push so it stays under `maxBytes`: oversized single
+ *  messages are dropped, then the oldest messages go first until it fits. */
+export function fitHistoryBody(history: { sessionName: string; messages: any[] }[], maxBytes: number): string {
+  const MSG_MAX = 250_000;
+  let trimmed = history.map((h) => ({ ...h, messages: h.messages.filter((m) => JSON.stringify(m).length <= MSG_MAX) }));
+  let body = JSON.stringify({ history: trimmed });
+  for (let keep = 200; body.length > maxBytes && keep >= 10; keep = Math.floor(keep / 2)) {
+    trimmed = trimmed.map((h) => ({ ...h, messages: h.messages.slice(-keep) }));
+    body = JSON.stringify({ history: trimmed });
+  }
+  return body;
+}
 async function pushHistory(): Promise<void> {
   try {
     // Changed sessions go out every 3s (the app re-reads an open chat from the
@@ -381,10 +393,13 @@ async function pushHistory(): Promise<void> {
     const sendAll = gate.history.shouldSend(fullSig, 60_000); // relay keeps it 2 minutes
     const payload = sendAll ? history : history.filter((h) => historySig.get(h.sessionName) !== sigOf(h));
     if (!payload.length) return;
+    // Fit the relay's default body limit (2 MB). Without this a long session
+    // fails on EVERY push (HTTP 413) and the app never shows its history.
+    const body = fitHistoryBody(payload, Number(process.env.SUPREMA_HISTORY_PUSH_MAX_BYTES ?? 1_500_000));
     const r = await relayFetch(`${RELAY_URL}/v1/bridge-history`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ history: payload }),
+      body,
     });
     if (r.ok) {
       gate.history.sent(fullSig);
