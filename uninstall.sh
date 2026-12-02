@@ -15,6 +15,17 @@ if [[ -f "$UNIT" ]]; then
   rm -f "$UNIT"
   systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
+# "Tailscale only" approve page: remove the tailscale serve entry that points at the bridge.
+if command -v tailscale >/dev/null 2>&1; then
+  target="http://127.0.0.1:${SUPREMA_VERIFY_PORT:-9775}"
+  ports=$(tailscale serve status --json 2>/dev/null | TARGET="$target" node -e '
+    let s = ""; process.stdin.on("data", (c) => (s += c)).on("end", () => {
+      const web = (JSON.parse(s || "{}").Web) || {};
+      for (const [hp, v] of Object.entries(web)) if (v?.Handlers?.["/"]?.Proxy === process.env.TARGET) console.log(hp.split(":").pop());
+    });' 2>/dev/null || true)
+  for p in $ports; do tailscale serve --https="$p" off >/dev/null 2>&1 || true; done
+fi
+
 # Background mode (macOS, WSL without systemd): stop the process by its path.
 if [[ -d "$BRIDGE_DIR" ]]; then
   pkill -f "$BRIDGE_DIR/dist/index.js" 2>/dev/null || true

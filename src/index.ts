@@ -18,6 +18,7 @@ import os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startStatusServer, getStatus, getApiInfo, listTailnetPeers, type TailnetPeer } from "./statusServer.js";
+import { startTailnetVerify, verifyState } from "./tailnetVerify.js";
 import { detectHarnesses } from "./harnessDetect.js";
 import { discoverSessions } from "./sessionDiscovery.js";
 import { sendToAgent, forgetConversation } from "./interactiveSession.js";
@@ -314,6 +315,8 @@ function authHeaders(): Record<string, string> {
       label: capLabel,
       tailscaleIp: api.ip,
       apiPort: api.port,
+      verifyUrl: verifyState.url, // "Tailscale only" approve page, or why there is none
+      verifyError: verifyState.error,
       ts: new Date().toISOString(),
     };
     h["x-bridge-status"] = Buffer.from(JSON.stringify(status)).toString("base64");
@@ -736,6 +739,7 @@ async function main(): Promise<void> {
   // Start the status server (relay federates this for the multi-network dashboard)
   const bridgePort = Number(flagPort ?? process.env.BRIDGE_PORT ?? 9764);
   startStatusServer(BRIDGE_ID, bridgePort);
+  void startTailnetVerify({ url: RELAY_URL, headers: authHeaders });
 
   // Detect installed harnesses and include in status
   const detected = await detectHarnesses();

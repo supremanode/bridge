@@ -65,6 +65,8 @@ The bridge is deliberately thin: it discovers harnesses, forwards prompts, and r
 | `BRIDGE_TOKEN` | — | Auth token from your Suprema account |
 | `BRIDGE_KEY` | — | Bridge key from your Suprema account. If the relay rejects it, the bridge logs `NOT LINKED` and runs no tasks until it is fixed |
 | `SUPREMA_APPROVALS` | — | Cap on this machine: `ask`, `machine` or `all`. The stricter of this and the user's setting is used |
+| `SUPREMA_TAILNET_VERIFY` | on | `0` turns off the "Tailscale only" approve page on this machine |
+| `SUPREMA_VERIFY_PORT` | `9775` | Local port of the approve page (published on the tailnet with `tailscale serve`, HTTPS port 8443, else 10000) |
 
 ## Approvals
 
@@ -102,6 +104,12 @@ Or by hand. The bridge is one folder, one service and one link:
 
 Your agents and their sessions are not touched. Claude Code's permission tool is started by the bridge for
 each run, so nothing was added to your Claude Code settings.
+
+## Tailscale only
+
+With "Tailscale only" on (Suprema app, Settings > Security), your machines take commands only from devices you verified through your own tailnet. The bridge publishes a small approve page on this machine's Tailscale address with `tailscale serve` (a real `https://<machine>.ts.net` certificate). The app opens a one-time link there, or shows it as a QR code to scan with a phone that has Tailscale on. Only your Tailscale login can approve; the answer goes to the relay over the bridge's own connection.
+
+Needs: Tailscale running with MagicDNS and HTTPS certificates on (admin console, DNS page). On Linux, once: `sudo tailscale set --operator=$USER`, then restart the bridge. The Security page shows the reason when a machine has no approve page.
 
 ## License
 
