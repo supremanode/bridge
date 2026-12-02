@@ -132,6 +132,22 @@ chmod 600 "$BRIDGE_DIR/.env"
 echo "✓ configured for relay: $RELAY_URL (id: $BRIDGE_ID)${PAIR_KEY:+ · key set}"
 [[ -z "$PAIR_KEY" ]] && echo "  ! no bridge key: the bridge runs but will not appear in your account until you add BRIDGE_KEY to $BRIDGE_DIR/.env"
 
+# ── 5b. "Tailscale only" (optional) ────────────────────────────────────────
+# Only for machines that already run Tailscale: let the bridge publish its approve
+# page on the tailnet (one sudo). Says nothing when Tailscale is absent or set up.
+if [[ "$(uname -s)" == "Linux" ]] && command -v tailscale >/dev/null 2>&1 \
+   && tailscale status --json 2>/dev/null | grep -q '"BackendState": *"Running"' \
+   && ! tailscale debug prefs 2>/dev/null | grep -q "\"OperatorUser\": *\"$USER\"" \
+   && { : </dev/tty; } 2>/dev/null; then
+  echo ""
+  echo "  This machine is on a tailnet. For the optional \"Tailscale only\" mode the bridge"
+  echo "  publishes a small approve page on it (runs: sudo tailscale set --operator=$USER)."
+  read -r -p "  Allow it? [Y/n] " TS_OK </dev/tty || TS_OK="n"
+  if [[ -z "$TS_OK" || "$TS_OK" =~ ^[Yy] ]]; then
+    sudo tailscale set --operator="$USER" && echo "✓ approve page allowed" || echo "  ! skipped (sudo failed); run it later if you want the mode"
+  fi
+fi
+
 # ── 6. start the bridge ────────────────────────────────────────────────────
 # systemd user service where it works (Linux with systemd); otherwise (macOS,
 # WSL without systemd, containers) a background process with a log file.

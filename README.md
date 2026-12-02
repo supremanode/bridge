@@ -109,7 +109,7 @@ each run, so nothing was added to your Claude Code settings.
 
 With "Tailscale only" on (Suprema app, Settings > Security), your machines take commands only from devices you verified through your own tailnet. The bridge publishes a small approve page on this machine's Tailscale address with `tailscale serve` (a real `https://<machine>.ts.net` certificate). The app opens a one-time link there, or shows it as a QR code to scan with a phone that has Tailscale on. Only your Tailscale login can approve; the answer goes to the relay over the bridge's own connection.
 
-Needs: Tailscale running with MagicDNS and HTTPS certificates on (admin console, DNS page). On Linux, once: `sudo tailscale set --operator=$USER`, then restart the bridge. The Security page shows the reason when a machine has no approve page.
+Needs: Tailscale running with MagicDNS and HTTPS certificates on (admin console, DNS page). On Linux the installer offers this once when Tailscale is already running (`sudo tailscale set --operator=$USER`); otherwise run it yourself and restart the bridge. The installer never installs Tailscale. The Security page shows the reason when a machine has no approve page.
 
 ## License
 
