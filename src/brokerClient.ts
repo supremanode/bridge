@@ -1,13 +1,13 @@
 /**
- * pi-network broker client — delivers messages to LIVE pi sessions via the
- * local broker Unix socket. Vendored from pi-network-dashboard/server/broker-sender.ts.
+ * Delivery to LIVE pi sessions, the instant full-memory path: the add-on inside each live pi window
+ * (extension/suprema-bridge-endpoint) calls pi.sendUserMessage() with what we send, so the running agent
+ * gets it, with no cold resume of a big session file.
  *
- * This is the instant, full-memory delivery path. The pi-network extension
- * running INSIDE each live pi process listens on broker.sock; when we send a
- * task_route envelope, the extension calls pi.sendUserMessage() — injecting the
- * message straight into the running agent. No cold-resume of a 22MB session file.
+ * Sends go through the bridge's own socket (endpointHub.ts); nothing else needs to be installed.
+ * The pi-intercom broker, when this machine has one, is read only to LIST sessions (names and folders of
+ * pi windows that do not run the add-on); nothing is sent through it, and it is optional.
  *
- * Wire protocol: length-prefixed JSON (4-byte big-endian length + UTF-8 payload).
+ * Wire protocol of that read: length-prefixed JSON (4-byte big-endian length + UTF-8 payload).
  * Socket: ~/.pi/agent/intercom/broker.sock (Unix domain socket).
  */
 import { createConnection } from "node:net";
@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { currentHub } from "./endpointHub.js";
 
 const BROKER_SOCK = process.env.PI_BROKER_SOCK || join(homedir(), ".pi/agent/intercom/broker.sock");
 
@@ -89,10 +90,6 @@ class BrokerClient extends EventEmitter {
       let msg: any;
       try { msg = JSON.parse(json); } catch { continue; }
       if (msg.type === "sessions") this.emit("_list", msg);
-      else if (msg.type === "delivered") this.emit("_deliver", msg);
-      else if (msg.type === "delivery_failed") this.emit("_deliver", { ...msg, delivered: false });
-      else if (msg.type === "result") this.emit("_result", msg);  // agent reply text
-      else if (msg.type === "message") this.emit("_message", msg);
     }
   }
 
@@ -111,61 +108,6 @@ class BrokerClient extends EventEmitter {
       };
       this.on("_list", handler);
       writeMessage(this.socket, { type: "list", requestId });
-    });
-  }
-
-  /**
-   * Send a plain message to the suprema-direct receiver registered for a named
-   * pi session. The receiving pi process's suprema-direct extension calls
-   * pi.sendUserMessage() — triggering the live agent with full memory.
-   *
-   * Target resolution is name-only, against `${sessionName}#suprema-direct` —
-   * NOT pid. The pi-network extension registers the SAME bare session name
-   * under the SAME pid (both extensions run inside one pi process), so a
-   * pid-based lookup can't tell the two registrations apart and risks routing
-   * our message to pi-network's entry instead (wrong framing, mesh reply
-   * format). The suffix is unique to suprema-direct, so exact-name match is
-   * unambiguous — if it's not found, no suprema-direct receiver is live here.
-   */
-  async sendToSession(sessionName: string, message: string): Promise<boolean> {
-    if (!this.isConnected()) return false;
-    const suffixed = `${sessionName}#suprema-direct`;
-    let target: string | undefined;
-    try {
-      const sessions = await this.listSessions();
-      target = sessions.find((s) => s.name === suffixed)?.name
-        ?? sessions.find((s) => s.name?.toLowerCase() === suffixed.toLowerCase())?.name;
-    } catch { /* best-effort */ }
-    if (!target) return false; // no live suprema-direct receiver for this session
-
-    const taskId = randomUUID();
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => { this.off("_deliver", handler); resolve(false); }, 10_000);
-      const handler = (msg: any) => {
-        if (msg.messageId === taskId || msg.taskId === taskId) {
-          clearTimeout(timer);
-          this.off("_deliver", handler);
-          resolve(msg.delivered !== false);
-        }
-      };
-      this.on("_deliver", handler);
-      // Plain user message — NOT a task_route envelope. The pi-network extension
-      // parses content.text: if it's JSON with type:"task_route" it injects heavy
-      // task framing ("Complete the task and return results") which makes the
-      // agent reply via the mesh instead of just answering. Plain text lands in
-      // the extension's deliverInboundMessage → pi.sendMessage(triggerTurn:true).
-      // expectsReply:true triggers an agent turn so the message is processed.
-      // The reply goes to the session JSONL → the web's pollDirectReply finds it.
-      writeMessage(this.socket, {
-        type: "send",
-        to: target,
-        message: {
-          id: taskId,
-          timestamp: Date.now(),
-          expectsReply: true,
-          content: { text: message },
-        },
-      });
     });
   }
 
@@ -195,17 +137,9 @@ async function getBroker(): Promise<BrokerClient> {
   finally { connectingPromise = null; }
 }
 
-/** Send a message to a live named pi session via the broker. Returns true if delivered. */
+/** Send a message to a live named pi session through the bridge's own socket. Returns true if it was written to the add-on. */
 export async function sendViaBroker(sessionName: string, message: string): Promise<boolean> {
-  try {
-    const client = await getBroker();
-    return await client.sendToSession(sessionName, message);
-  } catch {
-    try { await sharedClient?.disconnect(); } catch {}
-    sharedClient = null;
-    connectingPromise = null;
-    return false;
-  }
+  return currentHub()?.send(sessionName, message) ?? false;
 }
 
 /** Find the broker entry for a named session (by name, or pid if given).
@@ -219,26 +153,30 @@ export async function findBrokerSession(name: string, pid?: number): Promise<Bro
   } catch { return undefined; }
 }
 
-// ponytail: every pi send probed the broker (5s connect + 5s list timeout when
-// broker.sock exists but nothing's listening) before falling back to headless —
-// paid per message. Cache the list briefly so a burst of sends only pays once.
+// ponytail: the pi-intercom list is cached briefly so a burst of calls asks the broker once
+// (5s connect + 5s list timeout when broker.sock exists but nothing's listening).
 let sessionsCache: { ts: number; list: BrokerSession[] } | null = null;
 const SESSIONS_CACHE_MS = 8_000;
 
-/** List live sessions known to the broker (for discovery + name resolution). */
-export async function listBrokerSessions(): Promise<BrokerSession[]> {
-  if (sessionsCache && Date.now() - sessionsCache.ts < SESSIONS_CACHE_MS) return sessionsCache.list;
+/** The pi-intercom broker's list, when this machine has one; empty otherwise. */
+async function listLegacy(): Promise<BrokerSession[]> {
+  if (!existsSync(BROKER_SOCK)) return [];
   try {
     const client = await getBroker();
-    const list = await client.listSessions();
-    sessionsCache = { ts: Date.now(), list };
-    return list;
+    return await client.listSessions();
   } catch {
     try { await sharedClient?.disconnect(); } catch {}
     sharedClient = null;
-    sessionsCache = null;
     return [];
   }
+}
+
+/** List live pi sessions: the add-ons registered with this bridge, then whatever the pi-intercom broker adds. */
+export async function listBrokerSessions(): Promise<BrokerSession[]> {
+  const mine = currentHub()?.sessions() ?? [];
+  const seen = new Set(mine.map((m) => m.name.toLowerCase()));
+  if (!sessionsCache || Date.now() - sessionsCache.ts >= SESSIONS_CACHE_MS) sessionsCache = { ts: Date.now(), list: await listLegacy() };
+  return [...mine, ...sessionsCache.list.filter((l) => !seen.has(String(l.name).toLowerCase()))];
 }
 
 /** Check if the broker socket exists (quick liveness check). */

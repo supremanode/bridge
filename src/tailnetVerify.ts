@@ -112,6 +112,23 @@ async function tailscale(args: string[], timeout = 5000): Promise<string> {
   return stdout;
 }
 
+/** This machine's Tailscale HTTPS name, for `tailscale serve` (W19); null when it has none. */
+export const tailnetName: { dnsName: string | null; at: number } = { dnsName: null, at: 0 };
+
+/** Reads the name again at most once a minute. Never throws. */
+export async function refreshTailnetName(now = Date.now()): Promise<string | null> {
+  if (tailnetName.at && now - tailnetName.at < 60_000) return tailnetName.dnsName;
+  tailnetName.at = now;
+  try {
+    const st = JSON.parse(await tailscale(["status", "--json"]));
+    const dns = String(st.Self?.DNSName || "").replace(/\.$/, "");
+    tailnetName.dnsName = /^[a-z0-9.-]+\.ts\.net$/i.test(dns) ? dns : null;
+  } catch {
+    tailnetName.dnsName = null;
+  }
+  return tailnetName.dnsName;
+}
+
 /** Start the local page and publish it on the tailnet. Never throws; the outcome lands in verifyState. */
 export async function startTailnetVerify(relay: Relay): Promise<void> {
   if (process.env.SUPREMA_TAILNET_VERIFY === "0") { verifyState.error = "Switched off on this machine (SUPREMA_TAILNET_VERIFY=0)."; return; }

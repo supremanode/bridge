@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "id": "ollama",
+  "name": "Ollama",
+  "homepage": "https://ollama.com",
+  "maintainer": "Suprema Node",
+  "port": 11434,
+  "detect": { "path": "/api/tags" },
+  "actions": [
+    {
+      "id": "ask",
+      "label": "Ask a model",
+      "fields": [
+        {
+          "key": "model",
+          "label": "Model",
+          "type": "select",
+          "required": true,
+          "optionsFrom": { "path": "/api/tags", "pick": "models[].name" }
+        },
+        { "key": "prompt", "label": "Prompt", "type": "text", "required": true }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/generate",
+        "body": { "model": "{{model}}", "prompt": "{{prompt}}", "stream": false }
+      },
+      "result": { "type": "text", "from": "response" },
+      "timeoutS": 300
+    },
+    {
+      "id": "list-models",
+      "label": "List models",
+      "quick": true,
+      "fields": [],
+      "request": { "method": "GET", "path": "/api/tags" },
+      "result": { "type": "table", "from": "models" }
+    }
+  ]
+}

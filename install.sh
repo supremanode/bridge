@@ -167,6 +167,19 @@ WorkingDirectory=$BRIDGE_DIR
 EnvironmentFile=$BRIDGE_DIR/.env
 Environment=PATH=$(dirname "$(command -v node)"):$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=$(command -v node) $BRIDGE_DIR/dist/index.js
+# The app can stop or restart this bridge (v4 Block M05): a stop exits with code 0,
+# a restart exits with code 75. With Restart=on-failure systemd starts the bridge again
+# only after a non-zero exit (75), and leaves it down after a clean one (0).
+# The same two codes elsewhere, checked by reading the docs, not by running them:
+#   launchd (macOS), should a plist be added: KeepAlive { SuccessfulExit = false }
+#     restarts only after a non-zero exit, so 0 stays down and 75 comes back.
+#   Windows services (sc.exe failure ... actions= restart/60000): the recovery
+#     actions run after a non-zero exit; a clean exit is not a failure, so 0
+#     stays stopped and 75 comes back. NSSM restarts on every exit by default,
+#     0 included; set "nssm set <service> AppExit 0 Exit" so a stop stays stopped.
+#   The background start-up below (macOS today, WSL without systemd, containers)
+#     has no service manager: 0 stays down, and 75 stays down too, so a restart
+#     from the app ends with the bridge stopped until it is started again by hand.
 Restart=on-failure
 RestartSec=5
 
@@ -200,7 +213,17 @@ else
   echo "  Logs:     tail -f $BRIDGE_DIR/bridge.log"
   echo "  Stop:     pkill -f $BRIDGE_DIR/dist/index.js"
   echo "  Restart:  cd $BRIDGE_DIR && pnpm start"
+  echo "  Started without a service manager: a restart from the app stops the bridge."
+  echo "  Start it again here (above)."
 fi
+# v4 T61: a short command for the machine: `suprema rotate-key`.
+if mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+  printf '#!/bin/sh\nexec "%s" "%s/dist/index.js" "$@"\n' "$(command -v node)" "$BRIDGE_DIR" > "$HOME/.local/bin/suprema"
+  chmod +x "$HOME/.local/bin/suprema" 2>/dev/null || true
+fi
+echo ""
+echo "  Replace this machine's key after removing it from the account, or when in doubt:"
+echo "    ~/.local/bin/suprema rotate-key      then restart the service (above)"
 echo ""
 echo "  Add a coding agent so it can run tasks, e.g.:"
 echo "    npm i -g @anthropic-ai/claude-code   # or: codex, opencode, pi"

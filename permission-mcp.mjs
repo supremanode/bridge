@@ -12,7 +12,7 @@
  * Fails closed: no relay, unknown answer or timeout = not allowed.
  */
 import { appendFileSync } from "node:fs";
-import { createGate } from "./gate.mjs";
+import { createGate, parseGuarded } from "./gate.mjs";
 
 const argv = process.argv.slice(2);
 const arg = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
@@ -22,7 +22,12 @@ if (!RELAY || !TASK) { console.error("permission-mcp: --relay and --task require
 let HEADERS = {};
 try { HEADERS = JSON.parse(process.env.SUPREMA_AUTH_HEADERS || "{}"); } catch { HEADERS = {}; }
 
-const gate = createGate({ relayUrl: RELAY, taskId: TASK, headers: HEADERS, log: (m) => console.error(`[permission-mcp] ${m}`) });
+// v4 X03: --guarded <json> is the task's guarded-actions list; --auto-allow lets
+// every call the list does not cover through at once (Claude Code in "Allow everything").
+const GUARDED = arg("--guarded");
+const guarded = parseGuarded(GUARDED);
+if (GUARDED !== undefined && !guarded) { console.error("permission-mcp: --guarded must be a JSON object with an actions array"); process.exit(2); }
+const gate = createGate({ relayUrl: RELAY, taskId: TASK, headers: HEADERS, guarded, autoAllow: argv.includes("--auto-allow"), log: (m) => console.error(`[permission-mcp] ${m}`) });
 
 const TOOL = {
   name: "suprema_request_permission",

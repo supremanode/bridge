@@ -22,6 +22,7 @@ import os, { homedir } from "node:os";
 import path, { join } from "node:path";
 import { scanNamedSessions, findSessionIdByNameAsync } from "./sessionStoreScanner.js";
 import { findSessionMeta } from "./historyLoader.js";
+import type { SourceName, SourceState } from "./sessionSource.js";
 
 /** Authoritative live-session resolver: a running agent is appending to exactly
  *  ONE session file right now — the newest .jsonl in its harness store matching the
@@ -138,6 +139,11 @@ export interface AgentSession {
   unreachable?: boolean; // true = named session with NO resumable JSONL on disk. Web must REFUSE to send
                          //   (do not silently fall back to a random new session — that was the “Other”
                          //   timeout: a stale agent-file registration whose JSONL was gone/mismatched).
+  source?: SourceName;                    // v4 Block I: attached through a session source (sessionSource.ts), not found as a process here
+  paneId?: string;                        // the source's own id of the pane the agent runs in
+  agentState?: SourceState;               // the state the source reports (its `done` counts as idle)
+  agentKind?: string | null;              // the source's key for the kind of agent (herdr: pi, claude, codex, ...)
+  canSend?: boolean;                      // whether this bridge may write to the source (BRIDGE_HERDR_SEND=1)
 }
 
 // Match cmdline patterns → runtime + display name + model extraction.

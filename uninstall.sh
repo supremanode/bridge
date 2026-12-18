@@ -6,7 +6,7 @@
 set -euo pipefail
 BRIDGE_DIR="${BRIDGE_DIR:-$HOME/.suprema/bridge}"
 UNIT="$HOME/.config/systemd/user/suprema-bridge.service"
-EXT="$HOME/.pi/agent/extensions/suprema-direct"
+EXT="$HOME/.pi/agent/extensions/suprema-bridge-endpoint"
 
 if [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   systemctl --user disable --now suprema-bridge.service >/dev/null 2>&1 || true
@@ -35,6 +35,8 @@ if [[ -L "$EXT" ]]; then
   rm -f "$EXT"
   echo "Removed the pi add-on link. Restart open pi windows to unload it."
 fi
+# Link left by earlier versions, when the add-on was called suprema-direct.
+[[ -L "$HOME/.pi/agent/extensions/suprema-direct" ]] && rm -f "$HOME/.pi/agent/extensions/suprema-direct"
 
 echo ""
 echo "Suprema Bridge removed from this machine."

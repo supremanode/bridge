@@ -15,6 +15,12 @@ const HARNESS_IDS = [
   { id: "gemini", name: "Gemini CLI", bin: "gemini" },
   { id: "aider", name: "Aider", bin: "aider" },
   { id: "goose", name: "Goose", bin: "goose" },
+  // Block A01: the agents of the catalogue that speak ACP. Detection only; a missing program is simply not detected.
+  { id: "copilot", name: "GitHub Copilot CLI", bin: "copilot" },
+  { id: "grok", name: "Grok", bin: "grok" },
+  { id: "kimi-code", name: "Kimi Code", bin: "kimi" }, // the npm package @moonshot-ai/kimi-code puts one program on PATH, named kimi
+  { id: "antigravity", name: "Google Antigravity", bin: "antigravity" },
+  { id: "mimo", name: "MiMo Code", bin: "mimo" },
   // Installed and run through the Widgets page (widgets.ts).
   { id: "hermes", name: "Hermes", bin: "hermes" },
   { id: "openclaw", name: "OpenClaw", bin: "openclaw" },

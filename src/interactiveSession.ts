@@ -16,8 +16,10 @@
  * need to remember it. ponytail: persist conversationId↔sessionId to a file
  * so it survives bridge restart).
  */
-import { effectiveApprovals, claudeApprovalArgs, codexApprovalArgs } from "./approvals.js";
+import { effectiveApprovals, claudeApprovalArgs, codexApprovalArgs, seatbeltActive } from "./approvals.js";
+import { parseGuarded } from "../gate.mjs";
 import { codexFailure, parseCodexJson } from "./codexReply.js";
+import { claudeMcpConfig, codexMcp, type LocalMcpRef, type McpServerRef } from "./mcpMerge.js";
 import { runWidgetTurn, type WidgetGate, type WidgetTurn } from "./widgetAgent.js";
 import type { WidgetId } from "./widgets.js";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
@@ -28,7 +30,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 // Broker delivery is the LIVE path: when a pi session is running interactively
-// with the suprema-direct extension installed, the web app's message is injected
+// with the suprema-bridge-endpoint extension installed, the web app's message is injected
 // straight into that process as the user's own message (instant + no box). Falls
 // back to headless `pi -p --session` resume when the live session isn't
 // broker-reachable (extension absent, or `-p` headless run). Both paths produce
@@ -134,11 +136,14 @@ export async function sendToAgent(opts: {
   harness?: string;          // "claude-code" | "pi" | "codex" | "hermes" | "openclaw"
   sessionId?: string;        // scanned named session UUID — resume directly into it
   sessionName?: string;      // display name — used for broker delivery to the LIVE process
+  mcpServers?: McpServerRef[]; // v4 T36: the task's tool servers (MCP), each behind its task token
+  mcpLocal?: LocalMcpRef[]; // v4 T38: the tool servers that run on this machine
   pid?: number;              // live process pid — helps broker resolve display→registered name
   taskId?: string;           // v3.36 relay task id — enables the approve/deny permission MCP (claude)
   relayUrl?: string;         // v3.36 the bridge's effective relay (may come from --relay, not env)
   authHeaders?: Record<string, string>; // v3.36 the bridge's own relay auth (cap token + x-bridge-id) for the gate
   approvals?: string;        // user's approval mode from the relay: ask | machine | all
+  guarded?: unknown;         // v4 X03: the task's guarded-actions list from the relay (a bridge older than 0.0.18 never sent one)
 }): Promise<AgentReply> {
   const cwd = opts.cwd || process.cwd();
   let conv = conversations.get(opts.conversationId);
@@ -168,7 +173,7 @@ export async function sendToAgent(opts: {
 
   // Auto mode (default): for pi sessions, try the live broker delivery FIRST —
   // instant + the running session shows the message + reply. Only fall back to
-  // headless resume if the live session isn't broker-reachable (the suprema-direct
+  // headless resume if the live session isn't broker-reachable (the suprema-bridge-endpoint
   // extension isn't installed, or this is a `-p` run with no live process). Both
   // paths yield clean stderr/stdout; broker wins on speed + live-visibility.
   if (conv.runtime === "pi") {
@@ -195,19 +200,21 @@ export async function sendToAgent(opts: {
 }
 
 // v3.36: write the one-shot mcp-config for the permission gate server.
-// File lives in os.tmpdir; name includes the task id. Removed after the run.
-function writeMcpConfig(taskId: string, relayUrl: string, authHeaders: Record<string, string>): string {
+// v4 T36: the task's tool servers join it, each behind a task token that ends
+// with the task. File lives in os.tmpdir; name includes the task id. Removed
+// after the run.
+// v4 X03: `seatbelt` (Allow everything with a list) adds the list and lets the
+// gate allow every call the list does not cover.
+function writeMcpConfig(taskId: string, relayUrl: string, authHeaders: Record<string, string>, servers: McpServerRef[] = [], gate = true, local: LocalMcpRef[] = [], seatbelt: { guarded: unknown } | null = null): string {
   const self = fileURLToPath(new URL("../permission-mcp.mjs", import.meta.url));
-  const cfg = {
-    mcpServers: {
-      suprema: {
-        command: process.execPath,
-        args: [self, "--relay", relayUrl, "--task", taskId],
-        // the relay gates on the claiming bridge's identity → reuse its cap token
-        env: { SUPREMA_AUTH_HEADERS: JSON.stringify(authHeaders) },
-      },
-    },
-  };
+  const gateArgs = seatbelt ? ["--guarded", JSON.stringify(seatbelt.guarded ?? { actions: [] }), "--auto-allow"] : [];
+  const gateServer = gate ? {
+    command: process.execPath,
+    args: [self, "--relay", relayUrl, "--task", taskId, ...gateArgs],
+    // the relay gates on the claiming bridge's identity → reuse its cap token
+    env: { SUPREMA_AUTH_HEADERS: JSON.stringify(authHeaders) },
+  } : null;
+  const cfg = claudeMcpConfig(gateServer, servers, local);
   const p = path.join(os.tmpdir(), `suprema-mcp-${taskId}.json`);
   writeFileSync(p, JSON.stringify(cfg), { mode: 0o600 }); // holds the cap token
   return p;
@@ -233,7 +240,7 @@ function cleanPiReply(raw: string): string {
 }
 
 // Broker (live) delivery for pi sessions: if the live pi process is registered
-// on the broker (suprema-direct extension loaded in it), `send` the plain text
+// on the broker (suprema-bridge-endpoint extension loaded in it), `send` the plain text
 // to it — the extension calls `pi.sendUserMessage`, so the message appears in the
 // running session exactly as if you typed it (no box, no mesh footer) and the
 // agent turns immediately. The reply is written to the session JSONL by pi → we
@@ -244,8 +251,8 @@ function cleanPiReply(raw: string): string {
 // headless and double-execute the message against the same live session.
 async function sendToPiBroker(conv: AgentConversation, opts: { message: string; model?: string }, gate?: PiGate): Promise<AgentReply | undefined> {
   if (!conv.sessionName) return undefined;
-  // Is the target session's suprema-direct receiver currently live on the
-  // broker? Matched by the `#suprema-direct`-suffixed name ONLY — the
+  // Is the target session's suprema-bridge-endpoint receiver currently live on the
+  // broker? Matched by the `#suprema-bridge-endpoint`-suffixed name ONLY — the
   // pi-network extension registers the SAME bare session name under the SAME
   // pid (both run in the same pi process), so an unsuffixed name or pid match
   // would be ambiguous between the two extensions' entries. See brokerClient's
@@ -283,9 +290,9 @@ function execCwdForConv(conv: AgentConversation): string | undefined {
 
 // ── pi under Approvals "Ask" ────────────────────────────────────────────────────
 interface PiGate { task: string; relay: string; auth: Record<string, string> }
-const DIRECT_SUFFIX = "#suprema-direct";
+const DIRECT_SUFFIX = "#suprema-bridge-endpoint";
 const GATE_SUFFIX = "#suprema-gate"; // registered by the add-on when it can gate a turn
-const TURN_PREFIX = "__SUPREMA_TURN__"; // same string as in extension/suprema-direct
+const TURN_PREFIX = "__SUPREMA_TURN__"; // same string as in extension/suprema-bridge-endpoint
 const GATE_EXT_DIR = fileURLToPath(new URL("../extension/suprema-approvals", import.meta.url));
 
 /** What the live pi receiver of a session can do: nothing, deliver only, or deliver with approvals. */
@@ -394,7 +401,7 @@ async function sendToPi(conv: AgentConversation, opts: { message: string; model?
 // Uses runHeadless (resolve on exit) — claude spawns plugin subprocesses that
 // inherit the stdout pipe and keep it open after claude exits; promisify(execFile)
 // waits on `close` → hangs forever → "Agent timed out" (the same bug pi had).
-async function sendToClaude(conv: AgentConversation, opts: { message: string; model?: string; taskId?: string; relayUrl?: string; authHeaders?: Record<string, string>; approvals?: string }): Promise<AgentReply> {
+async function sendToClaude(conv: AgentConversation, opts: { message: string; model?: string; taskId?: string; relayUrl?: string; authHeaders?: Record<string, string>; mcpServers?: McpServerRef[]; mcpLocal?: LocalMcpRef[]; approvals?: string; guarded?: unknown }): Promise<AgentReply> {
   const modelArgs = opts.model ? ["--model", opts.model] : [];
   const resumeArgs = (conv.sessionId || conv.claudeSessionId) ? ["--resume", conv.sessionId || conv.claudeSessionId!] : [];
   // v3.36: permission gates — when we know the relay task, wire the permission
@@ -402,17 +409,34 @@ async function sendToClaude(conv: AgentConversation, opts: { message: string; mo
   // in the app instead of being silently auto-approved/denied.
   // The user chooses the mode in the app (Settings, Approvals).
   const mode = effectiveApprovals(opts.approvals);
+  // v4 X03: "Allow everything" for a user whose guarded-actions list covers shell
+  // commands runs with the gate instead of the skip flag; the gate asks for those
+  // calls and allows everything else at once. The seatbelt never keeps a session
+  // from starting: without its gate the task runs in ask mode.
+  const seatbelt = seatbeltActive(mode, opts.guarded);
+  const servers = opts.mcpServers ?? [];
+  const local = opts.mcpLocal ?? []; // v4 T38: the machine's own servers
+  const gate = mode === "ask" || seatbelt;
+  const noGate = (e?: unknown) => {
+    conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations();
+    return { answer: "", error: e ? `Approvals could not be set up, so the task was not run (${String((e as Error)?.message ?? e).slice(0, 160)}). To run without them, change Approvals in Settings.` : "Approvals could not be set up, so the task was not run (this bridge has no relay task to ask through)." };
+  };
   let mcpCfgPath: string | null = null;
-  if (mode === "ask" && opts.taskId && opts.relayUrl && opts.authHeaders) {
+  if ((gate || servers.length > 0 || local.length > 0) && opts.taskId && opts.relayUrl && opts.authHeaders) {
     try {
-      mcpCfgPath = writeMcpConfig(opts.taskId, opts.relayUrl, opts.authHeaders);
+      mcpCfgPath = writeMcpConfig(opts.taskId, opts.relayUrl, opts.authHeaders, servers, gate, local, seatbelt ? { guarded: parseGuarded(opts.guarded) } : null);
     } catch (e: any) {
       // Fail closed: without the approval gate the task does not run.
-      conv.busy = false; conv.lastActivity = new Date().toISOString(); persistConversations();
-      return { answer: "", error: `Approvals could not be set up, so the task was not run (${String(e?.message ?? e).slice(0, 160)}). To run without them, change Approvals in Settings.` };
+      if (!seatbelt) return noGate(e);
+      console.error(`  [approvals] the guarded-actions gate could not be set up (${String(e?.message ?? e).slice(0, 160)}); running in ask mode instead`);
+      try { mcpCfgPath = writeMcpConfig(opts.taskId, opts.relayUrl, opts.authHeaders, servers, true, local); }
+      catch (e2: any) { return noGate(e2); }
     }
   }
-  const permArgs = claudeApprovalArgs(mode, mcpCfgPath);
+  if (seatbelt && !mcpCfgPath) return noGate(); // nowhere to ask from: the same as ask mode, never the skip flag
+  const permArgs = seatbelt ? claudeApprovalArgs("ask", mcpCfgPath) : claudeApprovalArgs(mode, mcpCfgPath);
+  // v4 T36: with tool servers the config is read in every mode.
+  const mcpArgs = servers.length > 0 && mcpCfgPath && !permArgs.includes("--mcp-config") ? ["--mcp-config", mcpCfgPath] : [];
   // "--verbose" is required by Claude Code whenever --print is combined with
   // --output-format stream-json ("stream-json requires --verbose"); older
   // versions accept the flag too, so it is always passed.
@@ -421,7 +445,7 @@ async function sendToClaude(conv: AgentConversation, opts: { message: string; mo
       cwd: conv.cwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb" },
     });
   try {
-    const { stdout, stderr, code } = await runOnce(permArgs);
+    const { stdout, stderr, code } = await runOnce([...permArgs, ...mcpArgs]);
     if (code !== 0 && !stdout.trim()) {
       // Never retry without the gate: an old Claude Code is an error, not a
       // reason to run unapproved.
@@ -471,16 +495,18 @@ async function sendToWidget(conv: AgentConversation, opts: {
   return done(r.answer || "", r.error, r.sessionId);
 }
 
-async function sendToCodex(conv: AgentConversation, opts: { message: string; model?: string; approvals?: string }): Promise<AgentReply> {
+async function sendToCodex(conv: AgentConversation, opts: { message: string; model?: string; approvals?: string; mcpServers?: McpServerRef[]; mcpLocal?: LocalMcpRef[] }): Promise<AgentReply> {
+  const mcp = codexMcp(opts.mcpServers ?? [], opts.mcpLocal ?? []); // v4 T36: tool servers, tokens by environment variable; v4 T38: the machine's own
+
   const modelArgs = opts.model ? ["-m", opts.model] : [];
   const resumeArgs = (conv.sessionId) ? ["--resume", conv.sessionId] : [];
   // --skip-git-repo-check: codex refuses any folder that is not a git repo
   // ("Not inside a trusted directory") and prints nothing; folders picked in
   // the app rarely are repos.
-  const args = ["exec", "--json", "--skip-git-repo-check", ...codexApprovalArgs(effectiveApprovals(opts.approvals)), ...resumeArgs, ...modelArgs, opts.message];
+  const args = ["exec", "--json", "--skip-git-repo-check", ...codexApprovalArgs(effectiveApprovals(opts.approvals)), ...mcp.args, ...resumeArgs, ...modelArgs, opts.message];
   try {
     const { stdout, stderr, code } = await runHeadless("codex", args, {
-      cwd: conv.cwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb" },
+      cwd: conv.cwd || process.cwd(), timeoutMs: AGENT_TIMEOUT_MS, env: { ...process.env, TERM: "dumb", ...mcp.env },
     });
     const parsed = parseCodexJson(stdout);
     // codex --json has no "result" line: an empty answer is a failure, so say why
@@ -525,6 +551,17 @@ function parseStreamJson(stdout: string): { answer: string; usage?: { inputToken
 /** Get conversation state (for status: busy/idle). */
 export function getConversation(conversationId: string): AgentConversation | undefined {
   return conversations.get(conversationId);
+}
+
+/** v4 Block M02: a conversation started from the app without a first message (a spawn); its first turn comes later. */
+export function startConversation(o: { conversationId: string; harness: string; cwd: string }): AgentConversation {
+  const existing = conversations.get(o.conversationId);
+  if (existing) return existing;
+  const now = new Date().toISOString();
+  const conv: AgentConversation = { conversationId: o.conversationId, cwd: o.cwd, runtime: o.harness, createdAt: now, lastActivity: now, busy: false };
+  conversations.set(conv.conversationId, conv);
+  persistConversations();
+  return conv;
 }
 
 /** List all conversations (for history loading). */

@@ -175,46 +175,130 @@ export async function findSessionId(sessionName: string, cwdHint?: string): Prom
   return (await findSessionMeta(sessionName, cwdHint))?.id;
 }
 
-/** Read the last N messages from a session file. Reads only the tail to stay fast
- *  on 22MB files. Returns oldest→newest. Async — resolves the file path first. */
-export async function readSessionHistory(sessionName: string, maxMessages = 30, cwd?: string): Promise<HistoryMessage[]> {
+/** How much of a session file is ever read at once (the tail). */
+const TAIL_BYTES = 512 * 1024;
+
+/** The messages found in complete JSONL lines, oldest first. */
+function parseMessages(text: string): HistoryMessage[] {
+  const msgs: HistoryMessage[] = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let e: any;
+    try { e = JSON.parse(trimmed); } catch { continue; }
+
+    // pi format: { type:"message", timestamp, message:{ role, content:[{type:"text",text}] } }.
+    // Fall back to a flat shape (claude/other) where role+content sit on `e`.
+    const msg = e.message || e;
+    const role = msg.role || e.role;
+    if (role !== "user" && role !== "assistant") continue; // skip toolResult/session/model_change/etc.
+    const content = extractText(msg.content ?? msg.text ?? e.content);
+    if (content) msgs.push({ role, text: content, ts: parseTs(e.timestamp ?? msg.timestamp), model: msg.model });
+  }
+  return msgs;
+}
+
+/** The complete lines of a byte range that starts at file offset `start`, and
+ *  the offset after the last of them. A line still being written (no newline
+ *  yet) is left out, so a later read that starts at `lineOffset` sends it once. */
+function completeLines(buf: Buffer, start: number, size: number): { text: string; lineOffset: number } {
+  let end = buf.length - 1;
+  while (end >= 0 && buf[end] !== 0x0a) end--;
+  if (end < 0) return { text: "", lineOffset: start }; // no complete line in the range
+  return { text: buf.subarray(0, end + 1).toString("utf8"), lineOffset: start + end + 1 };
+}
+
+/** True when byte `pos` of the open file is the start of a line. */
+function atLineBoundary(fd: number, pos: number): boolean {
+  if (pos <= 0) return true;
+  const one = Buffer.alloc(1);
+  readSync(fd, one, 0, 1, pos - 1);
+  return one[0] === 0x0a;
+}
+
+/** The messages of one push and where the session file ends (v4 T59): `size`
+ *  is its length in bytes, `lineOffset` the position after its last complete
+ *  line — where a later incremental read (`readSessionHistorySince`) starts.
+ *  `truncated` says that older messages exist on the machine but are not here. */
+export interface HistoryTail { messages: HistoryMessage[]; size: number; lineOffset: number; truncated: boolean }
+
+/** Read the last N messages of a session file. Reads only its last 512 KB to
+ *  stay fast on 22 MB files. Returns oldest→newest. */
+export async function readSessionTail(sessionName: string, maxMessages = 30, cwd?: string): Promise<HistoryTail> {
   const file = await findSessionFile(sessionName, cwd);
-  if (!file) return [];
+  if (!file) return { messages: [], size: 0, lineOffset: 0, truncated: false };
 
   const fd = openSync(file, "r");
   try {
     const st = fstatSync(fd);
-    // ponytail: read last 512KB — enough for ~30-50 message turns. If the session
-    // is huge we only get the recent tail, which is what the user wants anyway.
-    const tailSize = Math.min(512 * 1024, st.size);
-    const buf = Buffer.alloc(tailSize);
-    readSync(fd, buf, 0, tailSize, Math.max(0, st.size - tailSize));
-    const text = buf.toString("utf8");
-    const lines = text.split("\n");
-
-    const msgs: HistoryMessage[] = [];
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{")) continue;
-      let e: any;
-      try { e = JSON.parse(trimmed); } catch { continue; }
-
-      // pi format: { type:"message", timestamp, message:{ role, content:[{type:"text",text}] } }.
-      // Fall back to a flat shape (claude/other) where role+content sit on `e`.
-      const msg = e.message || e;
-      const role = msg.role || e.role;
-      if (role !== "user" && role !== "assistant") continue; // skip toolResult/session/model_change/etc.
-      const content = extractText(msg.content ?? msg.text ?? e.content);
-      if (content) msgs.push({ role, text: content, ts: parseTs(e.timestamp ?? msg.timestamp), model: msg.model });
-    }
+    const start = Math.max(0, st.size - TAIL_BYTES);
+    const buf = Buffer.alloc(st.size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    const { text, lineOffset } = completeLines(buf, start, st.size);
+    const found = parseMessages(text);
     // Take the last N, return oldest→newest.
-    return msgs.slice(-maxMessages);
+    return { messages: found.slice(-maxMessages), size: st.size, lineOffset, truncated: start > 0 || found.length > maxMessages };
   } finally {
     closeSync(fd);
   }
 }
 
-function extractText(content: any): string {
+/** What a session file gained after byte `fromByte` (v4 T59). Reads at most the
+ *  last 512 KB: when more than that was added the read starts later than asked
+ *  and `from` says where — the caller then sends the whole tail instead. */
+export async function readSessionHistorySince(sessionName: string, fromByte: number, cwd?: string): Promise<{ messages: HistoryMessage[]; size: number; lineOffset: number; from: number }> {
+  const none = { messages: [] as HistoryMessage[], size: 0, lineOffset: 0, from: fromByte };
+  if (!Number.isSafeInteger(fromByte) || fromByte < 0) return none;
+  const file = await findSessionFile(sessionName, cwd);
+  if (!file) return none;
+
+  const fd = openSync(file, "r");
+  try {
+    const st = fstatSync(fd);
+    if (st.size < fromByte) return { ...none }; // a shorter file replaced the old one
+    const start = Math.max(fromByte, st.size - TAIL_BYTES);
+    const buf = Buffer.alloc(st.size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    let { text, lineOffset } = completeLines(buf, start, st.size);
+    // The first line is only whole when the read starts at a line boundary.
+    if ((start > fromByte || !atLineBoundary(fd, fromByte))) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return { messages: parseMessages(text), size: st.size, lineOffset, from: start };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** A session file's length and the offset after its last complete line, without
+ *  parsing it (reads at most its last 64 KB). `undefined` when there is no such
+ *  session. */
+export async function sessionFileEnd(sessionName: string, cwd?: string): Promise<{ size: number; lineOffset: number } | undefined> {
+  const file = await findSessionFile(sessionName, cwd);
+  if (!file) return undefined;
+  const fd = openSync(file, "r");
+  try {
+    const st = fstatSync(fd);
+    const start = Math.max(0, st.size - 64 * 1024);
+    const buf = Buffer.alloc(st.size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    return { size: st.size, lineOffset: completeLines(buf, start, st.size).lineOffset };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Read the last N messages from a session file. Reads only the tail to stay fast
+ *  on 22MB files. Returns oldest→newest. Async — resolves the file path first. */
+export async function readSessionHistory(sessionName: string, maxMessages = 30, cwd?: string): Promise<HistoryMessage[]> {
+  return (await readSessionTail(sessionName, maxMessages, cwd)).messages;
+}
+
+/** Join the text of a model or user message. Accepts a string, a pi content
+ *  array (text parts only; tool calls and images are skipped) or an object with
+ *  a `text` field. Returns "" when there is nothing to show. */
+export function extractText(content: any): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     // message parts: [{ type: "text", text }, ...]

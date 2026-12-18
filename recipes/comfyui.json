@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "comfyui",
+  "name": "ComfyUI",
+  "homepage": "https://www.comfy.org",
+  "maintainer": "Suprema Node",
+  "port": 8188,
+  "detect": { "path": "/system_stats" },
+  "fullApp": { "path": "/" },
+  "actions": [
+    {
+      "id": "queue-status",
+      "label": "Queue status",
+      "quick": true,
+      "fields": [],
+      "request": { "method": "GET", "path": "/queue" },
+      "result": { "type": "status" }
+    }
+  ]
+}

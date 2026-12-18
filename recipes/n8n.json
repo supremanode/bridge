@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "n8n",
+  "name": "n8n",
+  "homepage": "https://n8n.io",
+  "maintainer": "Suprema Node",
+  "port": 5678,
+  "detect": { "path": "/healthz" },
+  "fullApp": { "path": "/" },
+  "actions": []
+}

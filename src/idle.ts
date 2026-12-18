@@ -1,4 +1,5 @@
-/** Keeps an idle bridge quiet: about 9 relay requests a minute, was about 55. */
+/** Keeps an idle bridge quiet: about 4 relay requests a minute (v4 T59), was
+ *  about 9, and about 55 before that. */
 import { createHash } from "node:crypto";
 
 /** Says whether a payload is worth sending: it changed, or the last copy is old. */
@@ -19,7 +20,8 @@ export function sessionSignature(sessions: Array<{ lastActivity?: number }>): st
   return JSON.stringify(sessions.map((s) => ({ ...s, lastActivity: Math.floor((s.lastActivity ?? 0) / 60_000) })));
 }
 
-/** How often to ask for a Stop press. */
+/** How often to ask for a Stop press while the relay does not return Stop
+ *  requests with the task poll (a relay without v4 T59). */
 export function interruptInterval(activeTasks: number, lastTaskAt: number, now: number): number {
   return activeTasks > 0 || now - lastTaskAt < 5 * 60_000 ? 1_500 : 15_000;
 }

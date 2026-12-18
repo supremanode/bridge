@@ -1,46 +1,60 @@
 #!/usr/bin/env node
 /**
- * Auto-install the suprema-direct pi extension into the user's pi extension dir
- * so live sessions can receive web-app messages. Runs on `npm install` of the
- * bridge (via the "postinstall" script in apps/bridge/package.json).
+ * Auto-install the suprema-bridge-endpoint pi extension so live sessions can
+ * receive web-app messages. Runs on `npm install` / build of the bridge (via
+ * apps/bridge/package.json).
  *
- * It symlinks apps/bridge/extension/suprema-direct → ~/.pi/agent/extensions/
- * suprema-direct. A symlink keeps the extension in sync with bridge updates
- * (no stale copies). Idempotent + silently skips if pi isn't installed or the
- * target is already a symlink to our source. Never fails the install.
+ * It COPIES apps/bridge/extension/suprema-bridge-endpoint into the bridge's own
+ * install dir (~/.suprema/bridge/extension/) and symlinks
+ * ~/.pi/agent/extensions/suprema-bridge-endpoint to that copy. pi therefore
+ * never loads straight from a source checkout (which may be a moving worktree);
+ * re-running this script is how a new version is rolled out. A legacy
+ * `suprema-direct` link/copy from earlier versions is removed. Idempotent and
+ * never fails the install.
  */
-import { existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync, realpathSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const NAME = "suprema-bridge-endpoint";
+const LEGACY = "suprema-direct";
 
 const __dirname = process.env.INIT_CWD && existsSync(join(process.env.INIT_CWD, "extension"))
   ? process.env.INIT_CWD
   : join(fileURLToPath(import.meta.url), "..", "..");
 
-const src = resolve(__dirname, "extension", "suprema-direct");
-const destDir = join(homedir(), ".pi", "agent", "extensions");
-const dest = join(destDir, "suprema-direct");
+const src = resolve(__dirname, "extension", NAME);
+const installDir = join(homedir(), ".suprema", "bridge", "extension", NAME);
+const piDir = join(homedir(), ".pi", "agent", "extensions");
+const link = join(piDir, NAME);
+
+const lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; } };
 
 try {
-  if (!existsSync(src)) { // bridge not fully present (e.g. fresh clone mid-install) — skip
-    process.exit(0);
+  if (!existsSync(src)) process.exit(0); // bridge not fully present (fresh clone mid-install) — skip
+
+  // 1. Refresh the installed copy.
+  rmSync(installDir, { recursive: true, force: true });
+  mkdirSync(join(installDir, ".."), { recursive: true });
+  cpSync(src, installDir, { recursive: true });
+
+  // 2. Point pi at it (replace any stale entry).
+  mkdirSync(piDir, { recursive: true });
+  const cur = lstatOrNull(link);
+  if (!(cur?.isSymbolicLink() && readlinkSync(link) === installDir)) {
+    if (cur) rmSync(link, { recursive: true, force: true });
+    symlinkSync(installDir, link, "dir");
   }
-  if (!existsSync(destDir)) mkdirSync(destDir, { recursive: true });
-  // Already correct symlink? done. (lstatSync throws on a missing path, so guard it.)
-  let destLstat;
-  try { destLstat = existsSync(dest) ? lstatSync(dest) : undefined; } catch { destLstat = undefined; }
-  if (destLstat?.isSymbolicLink()) {
-    let target;
-    try { target = realpathSync(dest); } catch { try { target = readlinkSync(dest); } catch {} }
-    if (target && realpathSync(src) === target) process.exit(0);
-  }
-  // Replace an existing entry (old copy or stale symlink) with ours.
-  if (destLstat) rmSync(dest, { recursive: true, force: true });
-  symlinkSync(src, dest, "dir");
-  console.log(`  suprema-direct: installed → ${dest}`);
+
+  // 3. Drop the legacy name so the old extension doesn't register a second time.
+  const legacyLink = join(piDir, LEGACY);
+  if (lstatOrNull(legacyLink)) rmSync(legacyLink, { recursive: true, force: true });
+  rmSync(join(homedir(), ".suprema", "bridge", "extension", LEGACY), { recursive: true, force: true });
+
+  console.log(`  ${NAME}: installed → ${installDir} (linked from ${link})`);
 } catch (e) {
-  // Non-fatal: if we can't write to ~/.pi (permissions, read-only fs), the user
-  // falls back to direct/headless delivery for this run. Don't break `npm install`.
-  console.warn(`  suprema-direct: install skipped (${e instanceof Error ? e.message : e}) — direct mode will be used.`);
+  // Non-fatal: if we can't write to ~/.pi or ~/.suprema, the user falls back to
+  // direct/headless delivery for this run. Don't break the install.
+  console.warn(`  ${NAME}: install skipped (${e instanceof Error ? e.message : e}) — direct mode will be used.`);
 }
