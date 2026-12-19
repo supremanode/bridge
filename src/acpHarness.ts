@@ -10,7 +10,7 @@
  * ask, and under "all" it runs without asking.
  */
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -60,6 +60,12 @@ export const ACP_PRESETS: Record<string, AcpPreset> = {
   copilot: { id: "copilot", label: "GitHub Copilot CLI", command: "copilot", args: ["--acp"], tested: "1.0.128, 2026-12-17: initialize answered without a login (handshake only, first prompt pending M task)" },
   grok: { id: "grok", label: "Grok", command: "grok", args: ["agent", "stdio"], tested: "1.0.112, 2026-12-17: initialize answered without a login (handshake only, first prompt pending M task)" },
   "kimi-code": { id: "kimi-code", label: "Kimi Code", command: "kimi", args: ["acp"], tested: "2.10.1, 2026-12-17: initialize answered without a login (handshake only, first prompt pending M task)" },
+  // Block A03 (2026-12-19): Kilo Code answered `initialize` without a login (7.10.0, the bridge's own probe).
+  // Cursor's CLI documents an ACP mode (`agent acp`); `cursor-agent` is its longer name on PATH, used so an
+  // unrelated program called `agent` is never taken for it. Not run here: a preset that does not answer
+  // `initialize` is dropped by acpPresetsThatSpeak, so a wrong guess hides the agent instead of breaking a run.
+  kilo: { id: "kilo", label: "Kilo Code", command: "kilo", args: ["acp"], tested: "7.10.0, 2026-12-19: initialize answered without a login (handshake only)" },
+  cursor: { id: "cursor", label: "Cursor CLI", command: "cursor-agent", args: ["acp"], tested: "not run: from Cursor's docs (agent acp), first prompt pending M task" },
   antigravity: { id: "antigravity", label: "Google Antigravity", command: "antigravity", args: ["acp", "--process-per-session"], tested: "1.5.32, 2026-12-17: initialize answered without a login (handshake only, first prompt pending M task)" },
 };
 
@@ -250,4 +256,42 @@ export async function runAcpAgent(preset: AcpPreset, prompt: string, o: AcpRunOp
   } finally {
     await client?.stop();
   }
+}
+
+/** Where a user adds ACP agents of their own, without a bridge release. Read on this machine only, never sent by the relay. */
+export const USER_PRESETS_FILE = join(homedir(), ".suprema", "agents.json");
+
+/**
+ * v4 A03: loads `~/.suprema/agents.json`, a list of `{ id, label, command, args, env? }`. A preset is a command this
+ * machine runs, so the file must be this user's and writable by nobody else; the bridge's own presets are never
+ * replaced. Returns the ids added and one line per entry that was skipped. Never throws.
+ */
+export function loadUserPresets(file: string = USER_PRESETS_FILE): { added: string[]; skipped: string[] } {
+  const out = { added: [] as string[], skipped: [] as string[] };
+  let raw: string;
+  try {
+    const st = statSync(file);
+    if ((typeof process.getuid === "function" && st.uid !== process.getuid()) || (st.mode & 0o022)) {
+      out.skipped.push(`${file}: others can write it, so it is not read`);
+      return out;
+    }
+    raw = readFileSync(file, "utf8");
+  } catch { return out; } // no file: nothing to add
+  let list: unknown;
+  try { list = JSON.parse(raw); } catch { out.skipped.push(`${file}: not valid JSON`); return out; }
+  if (!Array.isArray(list)) { out.skipped.push(`${file}: must be a list`); return out; }
+  const builtIn = new Set(Object.keys(ACP_PRESETS));
+  for (const e of list.slice(0, 50)) {
+    const o = (e && typeof e === "object" ? e : {}) as Record<string, unknown>;
+    const id = typeof o.id === "string" ? o.id : "";
+    if (builtIn.has(id)) { out.skipped.push(`${id}: a built-in agent, kept as it is`); continue; }
+    const args = Array.isArray(o.args) && o.args.every((a) => typeof a === "string") ? (o.args as string[]) : null;
+    const env = o.env && typeof o.env === "object" && Object.values(o.env).every((v) => typeof v === "string") ? (o.env as Record<string, string>) : undefined;
+    if (!args || (o.env !== undefined && !env)) { out.skipped.push(`${id || "?"}: args must be a list of text, env a map of text`); continue; }
+    try {
+      registerAcpPreset({ id, label: typeof o.label === "string" && o.label.trim() ? o.label.trim().slice(0, 60) : id, command: String(o.command ?? ""), args, ...(env ? { env } : {}), tested: "added by the user (agents.json)" });
+      out.added.push(id);
+    } catch (err) { out.skipped.push(`${id || "?"}: ${err instanceof Error ? err.message : err}`); }
+  }
+  return out;
 }

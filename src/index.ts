@@ -21,7 +21,7 @@ import { readFileSync, statSync } from "node:fs";
 import { startStatusServer, getStatus, getApiInfo, listTailnetPeers, type TailnetPeer } from "./statusServer.js";
 import { startTailnetVerify, refreshTailnetName, tailnetName, verifyState } from "./tailnetVerify.js";
 import { detectHarnesses } from "./harnessDetect.js";
-import { ACP_PREFIX, acpPresetOf, acpPresetsThatSpeak, detectAcpPresets, runAcpAgent } from "./acpHarness.js";
+import { ACP_PREFIX, acpPresetOf, acpPresetsThatSpeak, detectAcpPresets, loadUserPresets, runAcpAgent } from "./acpHarness.js";
 import { discoverSessions } from "./sessionDiscovery.js";
 import { sendToAgent, forgetConversation, getConversation, startConversation } from "./interactiveSession.js";
 import { runSpawn, workspaceRoots } from "./spawn.js"; // v4 Block M02: a spawn control message starts an agent on this machine
@@ -1126,6 +1126,10 @@ async function main(): Promise<void> {
   const detected = await detectHarnesses();
   detectedHarnessNames = detected.map((h) => h.name);
   console.log(`  harnesses detected: ${detectedHarnessNames.join(", ") || "none"}`);
+  // v4 A03: ACP agents the user added in ~/.suprema/agents.json; the handshake below drops any that do not answer.
+  const userPresets = loadUserPresets();
+  if (userPresets.added.length) console.log(`  agents.json: added ${userPresets.added.join(", ")}`);
+  for (const why of userPresets.skipped) console.log(`  agents.json: skipped ${why}`);
   detectedAcpAgents = await detectAcpPresets();
   if (detectedAcpAgents.length) console.log(`  ACP agents: ${detectedAcpAgents.map((id) => ACP_PREFIX + id).join(", ")}`);
   // v4 T23: an installed program can lack its ACP mode. The handshake in the background keeps

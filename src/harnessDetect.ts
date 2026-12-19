@@ -21,6 +21,7 @@ const HARNESS_IDS = [
   { id: "kimi-code", name: "Kimi Code", bin: "kimi" }, // the npm package @moonshot-ai/kimi-code puts one program on PATH, named kimi
   { id: "antigravity", name: "Google Antigravity", bin: "antigravity" },
   { id: "mimo", name: "MiMo Code", bin: "mimo" },
+  { id: "cursor", name: "Cursor CLI", bin: "cursor-agent" }, // Block A03: through ACP (acp:cursor)
   // Installed and run through the Widgets page (widgets.ts).
   { id: "hermes", name: "Hermes", bin: "hermes" },
   { id: "openclaw", name: "OpenClaw", bin: "openclaw" },
