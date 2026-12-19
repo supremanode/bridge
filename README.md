@@ -1,6 +1,6 @@
 # @supremanode/bridge
 
-The thin client that connects your machine's coding agents (pi, Claude Code, Codex, Cursor) to the [Suprema Node](https://supremanode.com) relay.
+The thin client that connects your machine's coding agents (Claude Code, Codex, pi, and more through ACP) to the [Suprema Node](https://supremanode.com) relay.
 
 Suprema Node is a mobile-first control plane for AI coding agents. The bridge runs on your dev machine, discovers your local agent harnesses, and relays commands + answers between your phone and your agents. This repo is the **open** piece of an open-core product — the relay (smart routing, billing) is closed.
 
@@ -36,7 +36,21 @@ RELAY_URL=https://relay.supremanode.com BRIDGE_ID=my-laptop pnpm start
 ## Requirements
 
 - Node.js 22+
-- A coding agent harness installed locally (pi, Claude Code, Codex, or Cursor)
+- A coding agent installed locally. Supported: Claude Code, Codex, pi. Beta (through ACP unless noted): OpenCode,
+  Qwen Code, Goose, GitHub Copilot CLI, Grok, Kimi Code, Google Antigravity, Gemini CLI, Kilo Code, Cursor CLI, and
+  Aider (native, one task at a time). Coming soon: MiMo Code.
+
+### Adding another ACP agent
+
+Any agent that speaks the Agent Client Protocol can be added without a new bridge release. Put it in
+`~/.suprema/agents.json` and restart the bridge:
+
+```json
+[{ "id": "my-agent", "label": "My agent", "command": "my-agent", "args": ["--acp"] }]
+```
+
+The file is read on this machine only and must not be writable by other users. It cannot replace a built-in agent.
+The bridge keeps an agent only if it answers the ACP handshake; the app then offers it as Beta.
 - A Suprema Node account (the relay validates your bridge token)
 
 ## How it works
