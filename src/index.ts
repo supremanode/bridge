@@ -1038,6 +1038,9 @@ async function processTask(task: any): Promise<void> {
   // up. Default off; gated behind task.worktree === true (relay passes it).
   let execCwd = task.cwd;
   let worktree: { branch: string; path: string; repo: string } | undefined;
+  let result: Awaited<ReturnType<typeof runOneShot>>;
+  // The env changes above (a BYOK key, a subscription's login folder) must never outlive this task, even when it throws.
+  try {
   if (task.worktree && task.cwd) {
     // v4 T44: a branch of its own that stays until the user merges or discards it.
     const opened = await openWorktree({ home: os.homedir(), taskId: task.id, repo: task.cwd, run: worktreeRunner });
@@ -1050,15 +1053,17 @@ async function processTask(task: any): Promise<void> {
       execCwd = task.cwd;
     }
   }
-  const result = typeof task.harness === "string" && task.harness.startsWith(ACP_PREFIX)
+  result = typeof task.harness === "string" && task.harness.startsWith(ACP_PREFIX)
     ? await runAcpTask(task, execCwd)
     : useDeep
       ? await runOneShot(task, execCwd)
       : await execPty(task.harness, task.prompt, execCwd);
   // Task 5: capture git diffs for the exec dir (worktree if used, else cwd).
   result.filesChanged = await captureGitDiff(execCwd);
-  // restore BYOK-injected env vars (and those taken away for "own_login")
-  restoreEnv(prevByokEnv, process.env);
+  } finally {
+    // restore BYOK-injected env vars (and those taken away for "own_login" or set for a subscription)
+    restoreEnv(prevByokEnv, process.env);
+  }
 
   console.log(`✓ task ${task.id} → ${result.error ? "error" : "answered"} (${result.answer.length} chars${result.usage ? `, in=${result.usage.inputTokens} out=${result.usage.outputTokens}` : ""})`);
   const limit = result.error ? limitHitOf({ harness: task.harness, error: result.error }) : null;

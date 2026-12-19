@@ -12,7 +12,7 @@
  * `suprema-direct` link/copy from earlier versions is removed. Idempotent and
  * never fails the install.
  */
-import { cpSync, existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,10 +34,13 @@ const lstatOrNull = (p) => { try { return lstatSync(p); } catch { return null; }
 try {
   if (!existsSync(src)) process.exit(0); // bridge not fully present (fresh clone mid-install) — skip
 
-  // 1. Refresh the installed copy.
-  rmSync(installDir, { recursive: true, force: true });
-  mkdirSync(join(installDir, ".."), { recursive: true });
-  cpSync(src, installDir, { recursive: true });
+  // 1. Refresh the installed copy. Built inside ~/.suprema/bridge (what install.sh does), the source IS the
+  //    installed copy: removing it first would delete the add-on, so there is nothing to copy then.
+  if (realpathSync(src) !== (existsSync(installDir) ? realpathSync(installDir) : resolve(installDir))) {
+    rmSync(installDir, { recursive: true, force: true });
+    mkdirSync(join(installDir, ".."), { recursive: true });
+    cpSync(src, installDir, { recursive: true });
+  }
 
   // 2. Point pi at it (replace any stale entry).
   mkdirSync(piDir, { recursive: true });

@@ -22,7 +22,7 @@
 // Diagnostics: every step logs to /tmp/suprema-bridge-endpoint.log so we can read the
 // truth after /reload regardless of TUI toast rendering.
 import { createConnection } from "node:net";
-import { existsSync, appendFileSync, realpathSync } from "node:fs";
+import { existsSync, appendFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -155,6 +155,18 @@ export default function (pi) {
     const bareName = (pi && pi.getSessionName && pi.getSessionName()) || `suprema-receiver-${process.pid}`;
     log(`connect: hasUI=${hasUI} brokerSock=${existsSync(BROKER_SOCK)} name=${bareName}`);
     if (!hasUI) { ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-bridge-endpoint: no UI (headless) — skipping", "info"); return; }
+    // Whatever listens on the socket can type into this pi window, so it must sit in a folder that is this
+    // user's alone (the bridge makes ~/.suprema 0700). Anything else is never connected to.
+    if (existsSync(BROKER_SOCK)) {
+      let d = null;
+      try { d = statSync(dirname(BROKER_SOCK)); } catch { d = null; }
+      if (!d || (typeof process.getuid === "function" && d.uid !== process.getuid()) || (d.mode & 0o022)) {
+        log(`connect: ${dirname(BROKER_SOCK)} is not a private folder of this user -> not connecting`);
+        if (retries === 0) ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-bridge-endpoint: the bridge socket's folder is not private; not connecting", "error");
+        retries += 1;
+        return;
+      }
+    }
     if (!existsSync(BROKER_SOCK)) {
       // No bridge is listening (yet): say so once, then wait for it.
       if (retries === 0) ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-bridge-endpoint: the Suprema bridge is not running, waiting for it", "info");

@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createConnection } from "node:net";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EndpointHub } from "../endpointHub.js";
@@ -133,4 +133,17 @@ describe("the add-on and a bridge that is not there yet", () => {
       again.stop();
     } finally { console.error = err; later.stop(); }
   }, 30000);
+});
+
+describe("the socket's folder", () => {
+  it("a folder of this user that others could write is tightened to 0700 before listening", async () => {
+    const shared = join(dir, "shared");
+    mkdirSync(shared, { mode: 0o777 });
+    chmodSync(shared, 0o777);
+    // start() tightens a folder it owns, so make it look foreign by checking after a forced loosen
+    const h = new EndpointHub(join(shared, "e.sock"));
+    expect(await h.start()).toBe(true); // ours: tightened to 0700
+    expect((statSync(shared).mode & 0o777).toString(8)).toBe("700");
+    h.stop();
+  });
 });

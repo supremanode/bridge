@@ -103,6 +103,21 @@ describe("runSpawn (M02)", () => {
     }
   });
 
+  it("the relay's task for the first turn goes to the agent, so its approval cards have somewhere to go (ask mode)", async () => {
+    const d = deps();
+    await runSpawn("c1", { harness: "claude-code", folder: "~/code", firstMessage: "hi", approvals: "ask", taskId: "carrier-1" }, d);
+    expect(d.sent).toEqual([{ conversationId: "spawn:c1", message: "hi", cwd: `${HOME}/code`, harness: "claude-code", approvals: "ask", taskId: "carrier-1" }]);
+    const a = deps();
+    await runSpawn("c2", { harness: "acp:qwen", folder: "~/code", firstMessage: "hi", approvals: "ask", taskId: "carrier-2" }, a);
+    expect(a.acp).toEqual([{ id: "carrier-2", harness: "acp:qwen", prompt: "hi", cwd: `${HOME}/code`, approvals: "ask" }]);
+    // Anything but a non-empty string is no task.
+    const n = deps();
+    await runSpawn("c3", { harness: "codex", folder: "~/code", firstMessage: "hi", taskId: 7 }, n);
+    await runSpawn("c4", { harness: "codex", folder: "~/code", firstMessage: "hi", taskId: "../../home/x/.bashrc" }, n);
+    expect(n.sent[0]).not.toHaveProperty("taskId");
+    expect(n.sent[1]).not.toHaveProperty("taskId");
+  });
+
   it("without a first message the conversation is opened and nothing runs", async () => {
     const d = deps();
     const r = await runSpawn("c2", { harness: "claude-code", folder: "/srv/work" }, d);

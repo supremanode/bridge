@@ -11,7 +11,7 @@
  * Wire format: 4-byte big-endian length + UTF-8 JSON, the same as the add-on has always spoken.
  */
 import { createServer, createConnection, type Server, type Socket } from "node:net";
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -23,6 +23,8 @@ export const GATE_SUFFIX = "#suprema-gate";
 const MAX_FRAME = 256 * 1024;
 const MAX_CONNECTIONS = 200;
 const NAME_MAX = 300;
+/** A connection that has not said who it is by then is closed, so idle ones cannot fill the slots. */
+const REGISTER_MS = 10_000;
 
 export interface HubSession { name: string; id: string; pid?: number; cwd?: string; status?: string; model?: string }
 interface Entry { sock: Socket; session: HubSession }
@@ -47,7 +49,13 @@ export class EndpointHub {
   async start(): Promise<boolean> {
     if (this.server) return true;
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    try { chmodSync(dirname(this.path), 0o700); } catch { /* a folder that is not ours keeps its mode */ }
+    try { chmodSync(dirname(this.path), 0o700); } catch { /* checked below */ }
+    // Only a folder of this user that nobody else can write keeps another user from taking the socket's place.
+    const d = statSync(dirname(this.path));
+    if ((typeof process.getuid === "function" && d.uid !== process.getuid()) || (d.mode & 0o022)) {
+      this.log(`endpoint: ${dirname(this.path)} is not a private folder of this user; not listening`);
+      return false;
+    }
     if (existsSync(this.path)) {
       if (await answers(this.path)) { this.log(`endpoint: ${this.path} is in use by another bridge`); return false; }
       try { unlinkSync(this.path); } catch { /* listen reports it */ }
@@ -73,6 +81,8 @@ export class EndpointHub {
     this.open += 1;
     let buf = Buffer.alloc(0);
     let entry: Entry | null = null;
+    const unnamed = setTimeout(() => { if (!entry) sock.destroy(); }, REGISTER_MS);
+    unnamed.unref();
     sock.on("data", (chunk) => {
       buf = Buffer.concat([buf, chunk]);
       while (buf.length >= 4) {
@@ -102,6 +112,7 @@ export class EndpointHub {
     });
     sock.on("error", () => sock.destroy());
     sock.on("close", () => {
+      clearTimeout(unnamed);
       this.open -= 1;
       if (entry) this.entries = this.entries.filter((e) => e !== entry);
     });

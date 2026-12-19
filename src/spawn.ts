@@ -50,7 +50,7 @@ export interface SpawnDeps {
   /** ACP presets on this machine that answered. */
   acpAgents: string[];
   /** One turn of a native agent (sendToAgent): starts or continues its conversation. */
-  send: (o: { conversationId: string; message: string; cwd: string; harness: string; model?: string; approvals: ApprovalMode }) => Promise<{ answer: string; sessionId?: string; error?: string }>;
+  send: (o: { conversationId: string; message: string; cwd: string; harness: string; model?: string; approvals: ApprovalMode; taskId?: string }) => Promise<{ answer: string; sessionId?: string; error?: string }>;
   conversationOf: (conversationId: string) => { sessionId?: string; sessionName?: string } | undefined;
   /** A conversation without a first turn (startConversation). */
   startConversation: (o: { conversationId: string; harness: string; cwd: string }) => void;
@@ -119,6 +119,9 @@ export async function runSpawn(controlId: string, payload: Record<string, unknow
   const firstMessage = typeof payload.firstMessage === "string" && payload.firstMessage.trim() ? payload.firstMessage.trim() : "";
   // The relay sends the machine owner's Approvals setting ("ask" for a teammate); anything else asks.
   const approvals: ApprovalMode = payload.approvals === "all" || payload.approvals === "machine" ? payload.approvals : "ask";
+  // In ask mode the relay sends a task of its own for the first turn, so the agent's approval cards have somewhere to go.
+  // It ends up in a temp file name and a command line, so only an id-shaped value is taken.
+  const taskId = typeof payload.taskId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(payload.taskId) ? payload.taskId : undefined;
   const conversationId = `spawn:${controlId}`;
   let cwd = folder;
   let worktree: SpawnedSession["worktree"];
@@ -131,12 +134,12 @@ export async function runSpawn(controlId: string, payload: Record<string, unknow
   const extra = worktree ? { worktree } : {};
   if (acpPresetId(harness)) {
     if (!firstMessage) return { ok: false, error: "first_message_needed", message: PROBLEM_TEXT.first_message_needed(harness) };
-    const r = await d.runAcp({ id: `spawn-${controlId}`, harness, prompt: firstMessage, cwd, approvals });
+    const r = await d.runAcp({ id: taskId ?? `spawn-${controlId}`, harness, prompt: firstMessage, cwd, approvals });
     if (r.error || !r.sessionId) return { ok: false, error: "spawn_failed", message: r.error || "The agent did not start." };
     return { ok: true, session: { harness, cwd, sessionId: r.sessionId, ...extra } };
   }
   if (firstMessage) {
-    const r = await d.send({ conversationId, message: firstMessage, cwd, harness, ...(model ? { model } : {}), approvals });
+    const r = await d.send({ conversationId, message: firstMessage, cwd, harness, ...(model ? { model } : {}), approvals, ...(taskId ? { taskId } : {}) });
     if (r.error) return { ok: false, error: "spawn_failed", message: r.error };
   } else {
     d.startConversation({ conversationId, harness, cwd });
