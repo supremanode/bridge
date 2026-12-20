@@ -39,6 +39,9 @@ import { actOnWorktree, openWorktree, sweepDue, sweepWorktrees, type Runner } fr
 import { limitHitOf, limitLine } from "./limit.js";
 import { credentialLine, restoreEnv, subscriptionEnv, takeProviderKeys, wantsOwnLogin } from "./credential.js";
 import { readAll, fitUsage, usageAskOf, USAGE_EVERY_MS, type UsageReading } from "./usage.js";
+import { addAppCard, removeAppCard } from "./appCards.js";
+import { allAgentModels, modelsForHeader } from "./agentModels.js";
+import { inOrder, resumeLost, roomSessionOf } from "./roomTurns.js";
 import { createProxyHandler, ownBridgePorts, PREVIEW_BRIDGE_LEVEL, previewPortOf, startTunnel, type BridgeTunnel } from "./tunnel.js";
 import { createTailnetServe, type TailnetServe } from "./tailnetServe.js";
 import { hasAttachments, resolveAttachments, sweepAttachments } from "./attachments.js";
@@ -203,18 +206,27 @@ async function execOneshot(harness: string, prompt: string, cwd?: string, model?
 async function runOneShot(task: any, cwd?: string): Promise<HarnessResult> {
   if (typeof task.harness === "string" && task.harness.startsWith(ACP_PREFIX)) return runAcpTask(task, cwd);
   if (!APPROVAL_HARNESSES.has(task.harness)) return execOneshot(task.harness, task.prompt, cwd, task.model);
-  const conversationId = `oneshot:${task.id}`;
-  try {
-    const r = await sendToAgent({
-      conversationId, message: task.prompt, cwd, model: task.model, harness: task.harness,
-      sessionId: task.sessionId, sessionName: task.sessionName,
-      taskId: task.id, relayUrl: RELAY_URL, authHeaders: authHeaders(), approvals: task.approvals,
-      guarded: (task as any).guarded, // v4 X03: the guarded-actions list
-      mcpServers: task.mcpServers, // v4 T36
-      mcpLocal: task.mcpLocal, // v4 T38: the tool servers that run on this machine
-    });
-    return { answer: r.answer, error: r.error, usage: r.usage };
-  } finally { forgetConversation(conversationId); }
+  // Block N02: a turn of the agent's own session in a room keeps its conversation between turns and resumes it.
+  const room = roomSessionOf(task);
+  const conversationId = room ? room.conversationId : `oneshot:${task.id}`;
+  const turn = async (): Promise<HarnessResult> => {
+    if (room?.fresh) forgetConversation(conversationId); // a first join, or a rerun after a lost session: start over
+    const resumed = !!(room && getConversation(conversationId)?.sessionId);
+    try {
+      const r = await sendToAgent({
+        conversationId, message: task.prompt, cwd, model: task.model, harness: task.harness,
+        sessionId: task.sessionId, sessionName: task.sessionName,
+        taskId: task.id, relayUrl: RELAY_URL, authHeaders: authHeaders(), approvals: task.approvals,
+        guarded: (task as any).guarded, // v4 X03: the guarded-actions list
+        mcpServers: task.mcpServers, // v4 T36
+        mcpLocal: task.mcpLocal, // v4 T38: the tool servers that run on this machine
+      });
+      // The tool could not resume the session: the relay sends the message again as a first join (N04).
+      if (resumed && !r.answer && resumeLost(r.error)) { forgetConversation(conversationId); return { answer: "", error: "session_lost" }; }
+      return { answer: r.answer, error: r.error, usage: r.usage };
+    } finally { if (!room) forgetConversation(conversationId); }
+  };
+  return room ? inOrder(conversationId, turn) : turn();
 }
 const APPROVAL_HARNESSES = new Set(["claude-code", "codex", "pi", "hermes", "openclaw"]);
 
@@ -236,6 +248,7 @@ async function runAcpTask(task: any, cwd?: string): Promise<HarnessResult> {
   const r = await runAcpAgent(preset, String(task.prompt ?? ""), {
     cwd: cwd || process.cwd(),
     sessionId: task.sessionId,
+    model: typeof task.model === "string" ? task.model : undefined, // Block S03: sent with session/set_model when the agent listed it
     approvals: all ? "all" : "ask",
     ask,
     mcpServers: task.mcpServers, // v4 T36
@@ -510,6 +523,15 @@ function refreshUsage(): void {
   try { usageReadings = fitUsage(readAll()); } catch { /* best-effort: the next round tries again */ }
 }
 let tailnetAt = 0;
+/** Block S01: what each agent on this machine offers as models, read again every 30 minutes. */
+let modelLists: { at: number; value: ReturnType<typeof modelsForHeader> } | null = null;
+async function currentModelLists(): Promise<ReturnType<typeof modelsForHeader>> {
+  if (modelLists && Date.now() - modelLists.at < 30 * 60_000) return modelLists.value;
+  const ids = [...new Set([...(await detectHarnesses()).map((h) => h.id), ...detectedAcpAgents.map((a) => (a.startsWith(ACP_PREFIX) ? a : `${ACP_PREFIX}${a}`))])];
+  modelLists = { at: Date.now(), value: modelsForHeader(await allAgentModels(ids)) };
+  return modelLists.value;
+}
+
 async function pushSessions(): Promise<void> {
   try {
     const sessions = await discoverSessions();
@@ -521,12 +543,14 @@ async function pushSessions(): Promise<void> {
     // Unchanged lists are only refreshed now and then. A running task blocks the
     // long-poll, so this push is also what keeps the bridge "online" (30s).
     const all = [...sessions, ...attached];
-    const sig = sessionSignature(all) + JSON.stringify(tailnet);
+    // Block S01: the model lists, refreshed every half hour, ride along with the sessions (a header would be too small).
+    const models = await currentModelLists();
+    const sig = sessionSignature(all) + JSON.stringify(tailnet) + JSON.stringify(models);
     if (!gate.sessions.shouldSend(sig, activeTasks > 0 ? 20_000 : 60_000)) return;
     const r = await relayFetch(`${RELAY_URL}/v1/bridge-sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ sessions: all, tailnet }),
+      body: JSON.stringify({ sessions: all, tailnet, agentModels: models }),
     });
     if (r.ok) gate.sessions.sent(sig);
   } catch { /* best-effort — relay may be temporarily unreachable */ }
@@ -677,9 +701,23 @@ async function handleSpawn(c: { id: string; payload: Record<string, unknown> }):
   if (r.ok) void pushSessions();
 }
 
+/** My Apps (P01): the owner adds or removes a port card on this machine. The payload is not trusted: it is read field by field. */
+async function handleAppControl(c: { id: string; kind: string; payload: Record<string, unknown> }): Promise<void> {
+  const p = c.payload ?? {};
+  let result: object;
+  if (c.kind === "app.add") {
+    result = addAppCard({ port: p.port, name: p.name }, { ownPorts: ownBridgePorts(getApiInfo().port) });
+  } else {
+    result = removeAppCard(p.recipeId) ? { ok: true } : { ok: false, error: "not_found" };
+  }
+  console.log(`▶ ${c.kind} ${c.id}: ${(result as { ok: boolean }).ok ? "done" : `refused (${(result as { error?: string }).error})`}`);
+  await reportControl(c.id, result);
+}
+
 /** v4 Block M: the control messages the relay sends with a poll answer. */
 async function handleControl(c: BridgeControlMessage): Promise<void> {
   if (c.kind === "spawn") return handleSpawn(c);
+  if (c.kind === "app.add" || c.kind === "app.remove") return handleAppControl(c);
   if (c.kind === "bridge.stop" || c.kind === "bridge.restart") {
     console.log(`▶ ${c.kind} ${c.id}: asked from the app`);
     return handleBridgeControl(c, {

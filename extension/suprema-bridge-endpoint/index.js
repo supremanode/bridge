@@ -69,6 +69,18 @@ function loadGate() {
   return gateReady;
 }
 
+// Block S04: the model line helper, loaded the same way as the gate.
+const MODEL_PREFIX = "__SUPREMA_MODEL__";
+let modelReady = null;
+function loadModelHelper() {
+  if (!modelReady) {
+    const here = dirname(realpathSync(fileURLToPath(import.meta.url)));
+    const path = resolve(here, "..", "..", "model.mjs");
+    modelReady = import(pathToFileURL(path).href).catch((e) => { modelReady = null; throw e; });
+  }
+  return modelReady;
+}
+
 function writeMsg(sock, obj) {
   const json = JSON.stringify(obj);
   const len = Buffer.byteLength(json);
@@ -189,7 +201,7 @@ export default function (pi) {
       if (socket !== s) return;
       writeMsg(s, {
         type: "register",
-        session: { name: sessionName, pid: process.pid, cwd: ctx && ctx.cwd, model: "suprema-receiver", status: "online", startedAt: Date.now(), lastActivity: Date.now() },
+        session: { name: sessionName, pid: process.pid, cwd: ctx && ctx.cwd, model: "suprema-receiver", caps: ["model"], status: "online", startedAt: Date.now(), lastActivity: Date.now() },
       });
       log(`connect: register sent "${sessionName}" cwd=${ctx && ctx.cwd}`);
     });
@@ -218,7 +230,7 @@ export default function (pi) {
           const fromName = (msg.from && (msg.from.name || msg.from.id)) || "";
           log(`recv message from="${fromName}" text="${String(msg.message.content.text).slice(0, 60)}"`);
           if (typeof fromName === "string" && fromName.startsWith("suprema-bridge")) {
-            let text = String(msg.message.content.text);
+            const handleText = (text) => {
             if (text.startsWith(TURN_PREFIX + " ")) {
               // A turn to run under Approvals "Ask": arm the gate, deliver the real text.
               let payload = null;
@@ -227,7 +239,7 @@ export default function (pi) {
               if (!payload || typeof payload.text !== "string" || !g || !g.task || !g.relay) {
                 log("recv unreadable SUPREMA_TURN -> ignored");
                 ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-bridge-endpoint: unreadable gated message - ignored", "error");
-                continue;
+                return;
               }
               // The gate stays armed until the turn that took this text ends (see
               // message_end / turn_end below); until = backstop. The gate module
@@ -247,7 +259,7 @@ export default function (pi) {
               loadGate().then(deliver, (e) => {
                 ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify(`suprema-bridge-endpoint: approvals gate unavailable: ${e && e.message ? e.message : e}`, "error");
               });
-              continue;
+              return;
             }
             if (text === INTERRUPT_SENTINEL) {
               // ESC-equivalent: the user pressed Stop in the web. Abort the
@@ -255,7 +267,7 @@ export default function (pi) {
               log("recv INTERRUPT -> ctx.abort()");
               try { ctx && ctx.abort && ctx.abort(); ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify("suprema-bridge-endpoint: interrupted by web", "info"); }
               catch (e) { log(`abort threw: ${e && e.message ? e.message : e}`); }
-              continue;
+              return;
             }
             try { pi.sendUserMessage(text, { deliverAs: "steer" }); }
             catch (e) {
@@ -263,6 +275,15 @@ export default function (pi) {
               log(`sendUserMessage threw: ${em}`);
               ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify(`suprema-bridge-endpoint: delivery failed: ${em}`, "error");
             }
+            };
+            // Block S04: a model line in front means: switch this window to that model first, then deliver the text.
+            const asked = String(msg.message.content.text);
+            if (asked.startsWith(MODEL_PREFIX + " ")) {
+              loadModelHelper().then((m) => {
+                const parsed = m.parseModel(asked);
+                return m.switchModel(pi, ctx, parsed.model).then((note) => { log(`model: ${note}`); handleText(parsed.text); });
+              }, (e) => { log(`model helper unavailable: ${e && e.message ? e.message : e}`); handleText(asked.slice(asked.indexOf("\n") + 1)); });
+            } else handleText(asked);
           } else {
             ctx && ctx.ui && ctx.ui.notify && ctx.ui.notify(`suprema-bridge-endpoint: ignored send from "${fromName}"`, "info");
           }

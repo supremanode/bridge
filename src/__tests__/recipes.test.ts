@@ -112,7 +112,7 @@ describe("loadRecipes", () => {
     expect(console.warn).toHaveBeenCalledTimes(1);
   });
 
-  it("reads the catalog with its trust levels and skips entries that fail", () => {
+  it("reads the catalog and lists verified entries only: a community entry is skipped (My Apps P10)", () => {
     writeCatalog({
       v: 1,
       issuedAt: "2026-12-11T00:00:00Z",
@@ -124,8 +124,8 @@ describe("loadRecipes", () => {
       ],
     });
     const list = loadRecipes({ home });
-    expect(list.map((r) => [r.recipe.id, r.trust, r.source])).toEqual([["comfyui", "verified", "catalog"], ["n8n", "community", "catalog"]]);
-    expect(console.warn).toHaveBeenCalledTimes(2);
+    expect(list.map((r) => [r.recipe.id, r.trust, r.source])).toEqual([["comfyui", "verified", "catalog"]]);
+    expect(console.warn).toHaveBeenCalledTimes(3); // n8n and strange: not verified; broken: not verified either
   });
 
   it("ignores a catalog file that is empty or has another shape", () => {
@@ -138,10 +138,10 @@ describe("loadRecipes", () => {
 
   it("lets the catalog win an id and renames the local one", () => {
     writeLocal("ollama.json", { ...OLLAMA, name: "My Ollama", port: 11434 });
-    writeCatalog({ recipes: [{ recipe: OLLAMA, trust: "community" }] });
+    writeCatalog({ recipes: [{ recipe: OLLAMA, trust: "verified" }] });
     const list = loadRecipes({ home });
     expect(list.map((r) => r.recipe.id)).toEqual(["ollama", "ollama-yours"]);
-    expect(list[0].trust).toBe("community");
+    expect(list[0].trust).toBe("verified");
     expect(list[1].trust).toBe("yours");
     expect(list[1].recipe.name).toBe("My Ollama");
     // The hash is of the file's content, before the rename.

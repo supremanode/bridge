@@ -18,6 +18,7 @@
  */
 import { effectiveApprovals, claudeApprovalArgs, codexApprovalArgs, seatbeltActive } from "./approvals.js";
 import { parseGuarded } from "../gate.mjs";
+import { withModel } from "../model.mjs";
 import { codexFailure, parseCodexJson } from "./codexReply.js";
 import { claudeMcpConfig, codexMcp, type LocalMcpRef, type McpServerRef } from "./mcpMerge.js";
 import { runWidgetTurn, type WidgetGate, type WidgetTurn } from "./widgetAgent.js";
@@ -263,7 +264,11 @@ async function sendToPiBroker(conv: AgentConversation, opts: { message: string; 
 
   const sentAt = Date.now();
   let delivered = false;
-  try { delivered = await sendViaBroker(conv.sessionName!, gate ? turnMessage(opts.message, gate) : opts.message); }
+  // Block S04: a window whose add-on says it can switch models is told which model the conversation uses (a model line
+  // in front of the text). An older add-on would show that line to pi, so it never gets one.
+  const wire = gate ? turnMessage(opts.message, gate) : opts.message;
+  const body = opts.model && (await piCanSwitchModel(conv.sessionName)) ? withModel(wire, opts.model) : wire;
+  try { delivered = await sendViaBroker(conv.sessionName!, body); }
   catch { return undefined; }
   if (!delivered) return undefined;
 
@@ -303,6 +308,15 @@ async function piReceiver(sessionName?: string): Promise<"none" | "old" | "gate"
   const names = new Set(list.map((s) => String(s.name || "").toLowerCase()));
   if (!names.has(`${sessionName}${DIRECT_SUFFIX}`.toLowerCase())) return "none";
   return names.has(`${sessionName}${GATE_SUFFIX}`.toLowerCase()) ? "gate" : "old";
+}
+
+/** Block S04: true when the live window's add-on registered with the "model" capability. */
+async function piCanSwitchModel(sessionName?: string): Promise<boolean> {
+  if (!sessionName) return false;
+  try {
+    const want = `${sessionName}${DIRECT_SUFFIX}`.toLowerCase();
+    return (await listBrokerSessions()).some((s) => String(s.name || "").toLowerCase() === want && Array.isArray((s as { caps?: unknown }).caps) && ((s as { caps?: string[] }).caps ?? []).includes("model"));
+  } catch { return false; }
 }
 
 /** A message the live add-on arms the gate for, carrying the user's text. */

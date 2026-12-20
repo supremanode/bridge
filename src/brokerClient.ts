@@ -28,7 +28,7 @@ function writeMessage(sock: any, obj: any): void {
   sock.write(buf);
 }
 
-interface BrokerSession { name: string; id: string; pid?: number; cwd?: string; status?: string; model?: string; }
+interface BrokerSession { name: string; id: string; pid?: number; cwd?: string; status?: string; model?: string; caps?: string[]; }
 
 class BrokerClient extends EventEmitter {
   private socket: any = null;

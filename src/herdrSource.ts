@@ -4,7 +4,9 @@
  * herdr is a terminal multiplexer that knows agent state. When its socket is on
  * this machine, the bridge lists the agents (`agent.list`), follows their state
  * (`events.subscribe` on `pane.agent_status_changed`) and reads each pane with
- * `agent.read`. That half only reads.
+ * `agent.read`, source `visible`: the `recent` sources scroll an alternate-screen
+ * pane to capture its history, which makes the user's view jump (herdrdev/herdr
+ * #2793), and herdr refuses them while the agent works. That half only reads.
  *
  * Writing is a second, separate decision: `BRIDGE_HERDR_SEND=1`. Without it a
  * reply from the app is answered "Sending to herdr is off on this machine", and
@@ -187,7 +189,6 @@ const DIALOG_CLOSE_MS = 10_000;
 const SCREEN_EVERY_MS = 15_000;
 /** A subscription that closed without one event is not opened again at once. */
 const RESUBSCRIBE_MS = 30_000;
-export const SCREEN_LINES = 60;
 
 const STATUSES: HerdrStatus[] = ["idle", "working", "blocked", "done", "unknown"];
 
@@ -335,7 +336,7 @@ export function createHerdrSource(o: HerdrSourceOptions): HerdrSource {
   }
 
   async function read(paneId: string): Promise<string> {
-    const result = await o.client.call("agent.read", { target: paneId, source: "recent_unwrapped", lines: SCREEN_LINES, format: "text", strip_ansi: true });
+    const result = await o.client.call("agent.read", { target: paneId, source: "visible", format: "text", strip_ansi: true });
     return typeof result?.read?.text === "string" ? result.read.text : "";
   }
 
@@ -403,7 +404,10 @@ export function createHerdrSource(o: HerdrSourceOptions): HerdrSource {
         screens.set(session.paneId, { text, at: now(), status: entry?.agent.status ?? "unknown" });
         return text;
       } catch {
-        return cached?.text ?? ""; // the pane may have closed: the last screen is better than none
+        // The pane may have closed, or the read was refused: the last screen is better than none, and it is not
+        // tried again at once (the history push runs every few seconds).
+        if (cached) screens.set(session.paneId, { ...cached, at: now() });
+        return cached?.text ?? "";
       }
     },
 

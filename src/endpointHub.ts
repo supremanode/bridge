@@ -26,7 +26,7 @@ const NAME_MAX = 300;
 /** A connection that has not said who it is by then is closed, so idle ones cannot fill the slots. */
 const REGISTER_MS = 10_000;
 
-export interface HubSession { name: string; id: string; pid?: number; cwd?: string; status?: string; model?: string }
+export interface HubSession { name: string; id: string; pid?: number; cwd?: string; status?: string; model?: string; /** Block S04: what the add-on says it can do beyond delivering text (only "model" is read). */ caps?: string[] }
 interface Entry { sock: Socket; session: HubSession }
 
 function frame(obj: unknown): Buffer {
@@ -103,6 +103,8 @@ export class EndpointHub {
           cwd: typeof s.cwd === "string" ? s.cwd.slice(0, 1000) : undefined,
           status: "online",
           model: name.endsWith(GATE_SUFFIX) ? "suprema-gate" : "suprema-receiver",
+          // Only the capability this bridge knows is kept; anything else an add-on claims is ignored.
+          ...(Array.isArray(s.caps) && s.caps.includes("model") ? { caps: ["model"] } : {}),
         };
         entry = { sock, session };
         this.entries.push(entry);

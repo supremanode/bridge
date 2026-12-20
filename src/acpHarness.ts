@@ -14,6 +14,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
+import { acpAdvertises, noteAcpModels } from "./agentModels.js";
 import { buttonOf, mapButtons, startAcp, type AcpPermissionAsk } from "./acp.js";
 import { optionFor, unavailableButtons } from "./widgetAgent.js";
 import { acpMcpServers, type LocalMcpRef, type McpServerRef } from "./mcpMerge.js";
@@ -145,6 +146,8 @@ export interface AcpRunOptions {
   cwd: string;
   /** The session a follow-up message continues. */
   sessionId?: string;
+  /** Block S03: the model the person chose. Sent as `session/set_model` only when the agent listed it in `session/new`. */
+  model?: string;
   /** "all": every step runs without asking. "ask": each permission request goes to the person. */
   approvals: "all" | "ask";
   /**
@@ -237,6 +240,14 @@ export async function runAcpAgent(preset: AcpPreset, prompt: string, o: AcpRunOp
       const r = await client.request("session/new", { cwd: o.cwd, mcpServers: acpMcpServers(o.mcpServers ?? [], o.mcpLocal ?? []) }, 180_000);
       sessionId = r?.sessionId ? String(r.sessionId) : undefined;
       if (!sessionId) throw new Error("the agent opened no session");
+      noteAcpModels(acpHarnessOf(preset.id), r?.models?.availableModels); // Block S01: what the model picker offers for this agent
+    }
+    if (o.model) {
+      const harness = acpHarnessOf(preset.id);
+      if (acpAdvertises(harness, o.model)) {
+        try { await client.request("session/set_model", { sessionId, modelId: o.model }, 30_000); log(`model ${o.model}`); }
+        catch (e) { log(`could not set the model ${o.model}: ${String((e as Error)?.message ?? e).slice(0, 120)} - the agent's own model is used`); }
+      } else log(`this agent did not list models, so the chosen model ${o.model} was not sent`);
     }
     log(`${preset.label} via ACP (session ${sessionId})`);
     const res = await Promise.race([

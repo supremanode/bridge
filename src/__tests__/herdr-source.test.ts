@@ -272,7 +272,7 @@ describe("following the state (I01)", () => {
 });
 
 describe("reading a pane (I01)", () => {
-  it("reads the recent output as plain text, and keeps it for a while unless the agent changed state", async () => {
+  it("reads the visible screen as plain text, and keeps it for a while unless the agent changed state", async () => {
     const f = await fake();
     f.set(row("w1:p5", "idle"));
     f.screens.set("w1:p5", "answer line 1\nanswer line 2\n\n");
@@ -280,7 +280,7 @@ describe("reading a pane (I01)", () => {
     await s.sync();
     const session = s.sessions()[0];
     expect(await s.screen(session)).toBe("answer line 1\nanswer line 2");
-    expect(f.calls.find((c) => c.method === "agent.read")!.params).toEqual({ target: "w1:p5", source: "recent_unwrapped", lines: 60, format: "text", strip_ansi: true });
+    expect(f.calls.find((c) => c.method === "agent.read")!.params).toEqual({ target: "w1:p5", source: "visible", format: "text", strip_ansi: true });
     f.screens.set("w1:p5", "changed");
     expect(await s.screen(session)).toBe("answer line 1\nanswer line 2");
     expect(await s.screen(session, true)).toBe("changed");
@@ -294,6 +294,14 @@ describe("reading a pane (I01)", () => {
     expect(await s.screen(s.sessions()[0])).toBe("after the change");
     f.on("agent.read", () => ({ error: { code: "agent_not_running", message: "gone" } }));
     expect(await s.screen(s.sessions()[0], true)).toBe("after the change");
+    // A refused read is not retried on the next round: only after the screen pause, or when the agent changes state.
+    const reads = () => f.methods().filter((m) => m === "agent.read").length;
+    const before = reads();
+    expect(await s.screen(s.sessions()[0])).toBe("after the change");
+    expect(reads()).toBe(before);
+    clock += 16_000;
+    expect(await s.screen(s.sessions()[0])).toBe("after the change");
+    expect(reads()).toBe(before + 1);
   });
 });
 
@@ -469,7 +477,7 @@ describe("the screen in the history push (I01)", () => {
     const index = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
     expect(index).toContain("attachSources();");
     expect(index).toContain("const attached = await syncAttached();");
-    expect(index).toContain("body: JSON.stringify({ sessions: all, tailnet }),");
+    expect(index).toContain("body: JSON.stringify({ sessions: all, tailnet, agentModels: models }),");
     expect(index).toContain("canSend: herdrSendEnabled()");
     expect(index).toContain("if (attached || isAttachedConversation(task.conversationId)) {");
     expect(index).toContain("const reply = attached ? await attached.reply(task, String(task.prompt ?? \"\")) : { answer: \"\", error: notAttached(task.conversationId) };");

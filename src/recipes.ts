@@ -4,7 +4,7 @@
  * Two places hold recipes, both files on this machine:
  *   ~/.suprema/widgets/*.json  written by the user (trust "yours", unreviewed)
  *   ~/.suprema/catalog.json    the signed catalog fetched by W24
- *                              (trust "community" or "verified")
+ *                              (trust "verified" only: Suprema-made, 20 Dec 2026)
  * and, only to offer "Add" when the app is already running (W09), the
  * example recipes shipped next to the compiled files (recipes/).
  * Every recipe is checked with validateRecipe before it is listed. A broken
@@ -21,8 +21,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { RECIPE_LIMITS, isSafePath, placeholdersIn, validateRecipe, type InstallManager, type WidgetRecipe } from "./widgetRecipe.js";
 import type { TailnetServe } from "./tailnetServe.js";
+import { portWatcher } from "./portUp.js";
 
-export type RecipeTrust = "yours" | "community" | "verified";
+/** "community" is retired (My Apps P10): the store lists only widgets Suprema made. Nothing else reaches this machine through the catalog. */
+export type RecipeTrust = "yours" | "verified";
 export type RecipeSource = "local" | "catalog" | "bundled";
 
 export interface LoadedRecipe {
@@ -164,9 +166,9 @@ function loadCatalogFile(file: string): LoadedRecipe[] {
     if (!data || typeof data !== "object" || !Array.isArray((data as any).recipes)) return out;
     for (const item of (data as any).recipes) {
       if (!item || typeof item !== "object") continue;
-      const trust: RecipeTrust | null = item.trust === "verified" ? "verified" : item.trust === "community" ? "community" : null;
+      const trust: RecipeTrust | null = item.trust === "verified" ? "verified" : null;
       if (!trust) {
-        console.warn(`[recipes] skipped a catalog entry: trust must be community or verified`);
+        console.warn(`[recipes] skipped a catalog entry: only verified entries are listed`);
         continue;
       }
       const v = validateRecipe(item.recipe);
@@ -815,6 +817,16 @@ export function recipeOverview(o: { home?: string; bundledDir?: string } = {}): 
     }
   } catch {
     // No shipped examples next to the bridge: nothing to detect.
+  }
+  // My Apps P03: the apps that open whole carry `up`, the answer of a TCP check made in the background.
+  const fullApps = list.filter((r) => !!r.recipe.fullApp).map((r) => r.recipe.port);
+  if (fullApps.length) {
+    portWatcher.touch(fullApps);
+    for (const line of lines) {
+      if (line.hasFullApp !== true) continue;
+      const up = portWatcher.get(line.port as number);
+      if (up !== undefined) line.up = up;
+    }
   }
   if (fresh) void refreshReachability(o);
   if (unseen) void refreshDetected(o);
